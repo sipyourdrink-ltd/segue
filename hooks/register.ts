@@ -85,7 +85,8 @@ function clip(s, n) {
 }
 
 function render(messages) {
-  const out = [];
+  const full = [];
+  const entries = [];
   for (const m of messages) {
     const parts = [];
     if (m.text) parts.push(m.text);
@@ -98,14 +99,61 @@ function render(messages) {
     for (const r of m.toolResults || []) {
       parts.push(`[result${r.isError ? " error" : ""}] ${clip(r.text, TOOL_TEXT_CHARS)}`);
     }
-    if (parts.length) out.push(`${m.role.toUpperCase()}: ${parts.join("\n")}`);
+    if (parts.length) {
+      const rendered = m.role.toUpperCase() + ": " + parts.join("\n");
+      full.push(rendered);
+      const userText = prose(m);
+      if (userText) {
+        // A mixed user turn can also carry a large tool payload. Give only its
+        // prose priority; the payload competes with other optional context.
+        entries.push({ text: "USER: " + userText, keep: true });
+        const toolParts = parts.slice(m.text ? 1 : 0);
+        if (toolParts.length) entries.push({ text: "USER: " + toolParts.join("\n"), keep: false });
+      } else {
+        entries.push({ text: rendered, keep: false });
+      }
+    }
   }
-  let text = out.join("\n\n");
-  if (text.length > MAX_CHARS) {
-    text = text.slice(0, HEAD_CHARS) + "\n\n[… middle of the conversation omitted …]\n\n" +
-      text.slice(text.length - (MAX_CHARS - HEAD_CHARS));
+  const text = full.join("\n\n");
+  if (text.length <= MAX_CHARS) return text;
+
+  const marker = "[… some conversation content omitted …]";
+  const omitted = "\n\n" + marker + "\n\n";
+  const users = entries.filter(e => e.keep);
+  const userText = users.map(e => e.text).join("\n\n");
+  const userCost = users.reduce((n, e) => n + e.text.length + 2, 0);
+  const prefix = marker + "\n\n";
+  let remaining = MAX_CHARS - prefix.length - userCost;
+
+  // When user text alone does not fit, keep its beginning and end explicitly
+  // bounded. With no user prose, retain the same head/tail view of the context.
+  if (!users.length || remaining < 0) {
+    const bounded = users.length ? userText : text;
+    return bounded.slice(0, HEAD_CHARS) + omitted +
+      bounded.slice(-(MAX_CHARS - HEAD_CHARS - omitted.length));
   }
-  return text;
+
+  // Keep all user instructions when they fit, then spend the remaining budget
+  // on complete early and recent messages. Emit in the original order.
+  const headBudget = Math.min(HEAD_CHARS, remaining);
+  let headUsed = 0;
+  for (const entry of entries) {
+    const cost = entry.text.length + 2;
+    if (!entry.keep && headUsed + cost <= headBudget) {
+      entry.keep = true;
+      headUsed += cost;
+      remaining -= cost;
+    }
+  }
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    const cost = entry.text.length + 2;
+    if (!entry.keep && cost <= remaining) {
+      entry.keep = true;
+      remaining -= cost;
+    }
+  }
+  return prefix + entries.filter(e => e.keep).map(e => e.text).join("\n\n");
 }
 
 function block(text, tag) {
