@@ -81,7 +81,7 @@ Update: `claude plugin marketplace update sipyourdrink`, then `claude plugin upd
 
 Claude Code: `claude plugin uninstall segue@sipyourdrink`, then remove `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS` from `env` in `~/.claude/settings.json` if nothing else needs it, and any `segue` entry under `pluginConfigs`. A clone loaded with `--plugin-dir` or `CLAUDE_CODE_PLUGIN_DIRS`: drop it from the flag or the variable and delete the clone.
 
-Codex: disable `segue` in `/plugins` and delete the clone (or the five entries you pasted into `~/.codex/hooks.json`).
+Codex CLI users can run `codex plugin remove segue@sipyourdrink` and then `codex plugin marketplace remove sipyourdrink` if no other plugin uses the marketplace. For a manual installation, remove the five entries you added to `~/.codex/hooks.json`. You can then delete the clone.
 
 Cards in `~/.claude/handoffs/` and `~/.codex/handoffs/` are plain files and stay until you delete them.
 
@@ -99,13 +99,18 @@ The same card, pointer, hold and guard run under Codex through its command hooks
 | who writes the card | `$.model.complete` on Haiku | `codex exec --ephemeral` on the model you pick (`SEGUE_MODEL`, default: your Codex default) |
 | the context's fill | from the engine | estimated from the transcript's last `token_count` |
 
-Install from a clone (hooks from plugins run only after you trust them in `/hooks`):
+Install with the Codex CLI (tested with 0.177.4 on Linux) using the marketplace in the clone.
 
 ```bash
 git clone https://github.com/sipyourdrink-ltd/segue ~/.codex/segue-plugin
+codex plugin marketplace add ~/.codex/segue-plugin
+codex plugin add segue@sipyourdrink
+codex plugin list --marketplace sipyourdrink
 ```
 
-Then register the marketplace at `~/.agents/plugins/marketplace.json` (the repository's own [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json) is a template: point `source.path` at the clone), run `/plugins` in Codex, enable `segue`, and trust its hooks in `/hooks`. Without plugins, paste the five entries of `codex/hooks.json` into `~/.codex/hooks.json` with `$PLUGIN_ROOT` replaced by the clone's path.
+Open a new Codex session and review the five hooks in `/hooks`. They run only after you trust them. If the plugin is enabled but the hooks are missing, update Codex or remove the plugin before using the manual setup.
+
+For manual setup, clone the repository as above and merge the five entries from [`codex/hooks.json`](codex/hooks.json) into `~/.codex/hooks.json`. Replace `$PLUGIN_ROOT` with the clone's absolute path, then review and trust the hooks in `/hooks`.
 
 Options are environment variables, read by the hook process: `SEGUE_MODEL`, `SEGUE_HANDOFF_DIR`, `SEGUE_CENSUS_COMMAND`, `SEGUE_HOLD_MINUTES`, `SEGUE_GUARD_PERCENT` — the same meaning as the Claude Code options below — and `SEGUE_TIMEOUT_SECONDS` (default 180) for the model call. Pick a fast model for `SEGUE_MODEL`: the call runs with low reasoning effort from an empty directory in a read-only sandbox, and the card is only as good as the model that writes it. When the call fails or times out, the compaction proceeds and a card with the running subagents is still written. State (running subagents, the last card's path) lives in the plugin's data directory, or `~/.codex/segue/` when the hooks are wired by hand.
 
