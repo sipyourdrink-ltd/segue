@@ -936,3 +936,44 @@ test("a long request older than the tail closes the card and is skipped on resum
   expect(lines.slice(0, n).join("\n")).toContain("step 3 done");
   expect(r.messages.some(m => m.text.includes(LONG_REQUEST))).toBe(true);
 });
+
+test("transcript clipping keeps user instructions between large tool-result blocks", async ($, on) => {
+  const noise = side => Array.from({ length: 300 }, (_, i) => ({
+    role: "user", text: "", toolUses: [],
+    toolResults: [{ text: side + " tool result " + i + ": " + "noise ".repeat(300) }],
+  }));
+  const first = "Keep the public API unchanged throughout this task.";
+  const middle = "Also preserve the offline export and its documented keyboard shortcuts.";
+  const last = "Continue with the requested implementation and verification.";
+  const messages = [
+    { role: "user", text: first, toolUses: [] },
+    ...noise("before"),
+    { role: "user", text: middle, toolUses: [] },
+    ...noise("after"),
+    { role: "user", text: last, toolUses: [] },
+  ];
+  const seen = world(on, answered("<summary>" + SUMMARY + "</summary><handoff>" + CARD + "</handoff>"));
+  await $.session.compact({ trigger: "manual", messages });
+  const transcript = seen.prompts[0].match(/^<transcript>\n([\s\S]*?)\n<\/transcript>/)[1];
+  expect(transcript).toContain(first);
+  expect(transcript).toContain(middle);
+  expect(transcript).toContain(last);
+  expect(transcript.indexOf(first) < transcript.indexOf(middle)).toBe(true);
+  expect(transcript.indexOf(middle) < transcript.indexOf(last)).toBe(true);
+  expect(transcript.length <= 420_000).toBe(true);
+});
+
+test("user text alone over the transcript limit stays bounded and keeps both ends", async ($, on) => {
+  const messages = [
+    { role: "user", text: "EARLIEST_REQUEST " + "a".repeat(230_000), toolUses: [] },
+    { role: "assistant", text: "Recorded the first request.", toolUses: [] },
+    { role: "user", text: "b".repeat(230_000) + " LATEST_REQUEST_END", toolUses: [] },
+  ];
+  const seen = world(on, answered("<summary>" + SUMMARY + "</summary><handoff>" + CARD + "</handoff>"));
+  await $.session.compact({ trigger: "manual", messages });
+  const transcript = seen.prompts[0].match(/^<transcript>\n([\s\S]*?)\n<\/transcript>/)[1];
+  expect(transcript).toContain("EARLIEST_REQUEST");
+  expect(transcript).toContain("LATEST_REQUEST_END");
+  expect(transcript).toContain("omitted");
+  expect(transcript.length <= 420_000).toBe(true);
+});

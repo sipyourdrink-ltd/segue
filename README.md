@@ -262,6 +262,8 @@ CI installs the latest Claude Code on every run, so a red badge means the interf
 
 ### limits
 
+The transcript sent to the summary model is limited to 420,000 characters. When it is too long, user prose is kept ahead of assistant and tool output, in its original order. If user text alone exceeds the limit, only its beginning and end fit; an omission marker makes the loss explicit. This does not guarantee that the model retains every instruction in its summary.
+
 - **The interface is experimental.** A Claude Code update can change it. The failure mode is the built-in compaction, and the toast or the debug log says so.
 - **The card is written by a small model.** It is told to cite an artefact for every "done" and to mark the rest unconfirmed, and the agent is told to check the card against the repository. It is still a hypothesis.
 - **The summary is short on purpose** (up to 15 sentences). Detail belongs in the card and in the files it points to.
