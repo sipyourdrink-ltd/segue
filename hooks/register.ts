@@ -85,6 +85,7 @@ function clip(s, n) {
 }
 
 function render(messages) {
+  const full = [];
   const entries = [];
   for (const m of messages) {
     const parts = [];
@@ -98,13 +99,22 @@ function render(messages) {
     for (const r of m.toolResults || []) {
       parts.push(`[result${r.isError ? " error" : ""}] ${clip(r.text, TOOL_TEXT_CHARS)}`);
     }
-    if (parts.length) entries.push({
-      text: m.role.toUpperCase() + ": " + parts.join("\n"),
-      // Tool results and host wrappers also arrive in user-role messages.
-      keep: Boolean(prose(m)),
-    });
+    if (parts.length) {
+      const rendered = m.role.toUpperCase() + ": " + parts.join("\n");
+      full.push(rendered);
+      const userText = prose(m);
+      if (userText) {
+        // A mixed user turn can also carry a large tool payload. Give only its
+        // prose priority; the payload competes with other optional context.
+        entries.push({ text: "USER: " + userText, keep: true });
+        const toolParts = parts.slice(m.text ? 1 : 0);
+        if (toolParts.length) entries.push({ text: "USER: " + toolParts.join("\n"), keep: false });
+      } else {
+        entries.push({ text: rendered, keep: false });
+      }
+    }
   }
-  const text = entries.map(e => e.text).join("\n\n");
+  const text = full.join("\n\n");
   if (text.length <= MAX_CHARS) return text;
 
   const marker = "[… some conversation content omitted …]";

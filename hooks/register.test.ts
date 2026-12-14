@@ -977,3 +977,34 @@ test("user text alone over the transcript limit stays bounded and keeps both end
   expect(transcript).toContain("omitted");
   expect(transcript.length <= 420_000).toBe(true);
 });
+
+test("large tool payloads in a user message cannot displace another user instruction", async ($, on) => {
+  const payload = side => Array.from({ length: 300 }, (_, i) => ({
+    text: side + " result " + i + ": " + "noise ".repeat(300),
+  }));
+  const middle = "Preserve the offline export and keyboard shortcuts before shipping.";
+  const messages = [
+    { role: "user", text: "Start by retaining the documented public interface.", toolUses: [], toolResults: payload("before") },
+    { role: "user", text: middle, toolUses: [] },
+    { role: "user", text: "Finish the implementation and verification without changing scope.", toolUses: [], toolResults: payload("after") },
+  ];
+  const seen = world(on, answered("<summary>" + SUMMARY + "</summary><handoff>" + CARD + "</handoff>"));
+  await $.session.compact({ trigger: "manual", messages });
+  const transcript = seen.prompts[0].match(/^<transcript>\n([\s\S]*?)\n<\/transcript>/)[1];
+  expect(transcript).toContain(messages[0].text);
+  expect(transcript).toContain(middle);
+  expect(transcript).toContain(messages[2].text);
+  expect(transcript.length <= 420_000).toBe(true);
+});
+
+test("a short mixed user message retains its complete original rendering", async ($, on) => {
+  const messages = [{
+    role: "user", text: "Keep the public interface as documented.",
+    toolUses: [{ tool: "Read", input: { file_path: "a.ts" } }],
+    toolResults: [{ text: "file content" }],
+  }];
+  const seen = world(on, answered("<summary>" + SUMMARY + "</summary><handoff>" + CARD + "</handoff>"));
+  await $.session.compact({ trigger: "manual", messages });
+  const transcript = seen.prompts[0].match(/^<transcript>\n([\s\S]*?)\n<\/transcript>/)[1];
+  expect(transcript).toBe('USER: Keep the public interface as documented.\n[tool Read {"file_path":"a.ts"}]\n[result] file content');
+});
