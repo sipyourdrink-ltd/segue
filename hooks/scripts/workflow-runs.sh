@@ -1,25 +1,15 @@
 #!/bin/sh
-# segue: SessionStart handler that re-injects the handoff pointer after a
-# compaction, resume or clear event, and the state of this session's Workflow
-# runs resolved from disk at this moment.
+# segue: after a compaction or a resume, the state of this session's Workflow runs, resolved from disk now.
 #
-# This classic hook complements the function hook: the function hook writes
-# the card and bolts a trailing user message onto the compacted summary;
-# this hook reads the card pointer the function hook left under cwd/.claude/
-# and prints it, which the engine adds to the context right after the summary.
-# If the function hook never ran (CLI without function-hook runtime), this is
-# the only path the next session has to the card.
+# The card is written before the compaction; a Workflow started in the background usually ends after it, so
+# its state is not read from the card but looked up here, every time: a run directory
+# ~/.claude/projects/<project>/<session>/subagents/workflows/wf_*/journal.jsonl without its terminal record
+# ~/.claude/projects/<project>/<session>/workflows/wf_*.json is still running; with the record, the record's
+# status is the outcome.
 #
-# The card is written once, before the compaction; a Workflow run started in
-# the background usually ends after it. So the runs are not read from the card
-# but resolved here, every time: a run directory
-# ~/.claude/projects/<project>/<session>/subagents/workflows/wf_*/journal.jsonl
-# without its terminal record ~/.claude/projects/<project>/<session>/workflows/wf_*.json
-# is still running; with the record, the record's status is the outcome.
-#
-# Output is plain text: for SessionStart the engine adds stdout to the context.
-# Fail-open: no pointer file and no runs → nothing printed. A field that cannot
-# be read is printed as "id unknown"; the hook never fails session start.
+# Output is plain text: for SessionStart the engine adds stdout to the context. Everything printed comes from
+# files the host wrote for this session; nothing in the working directory is read. No runs: nothing printed. A
+# field that cannot be read is printed as "id unknown"; the hook never fails session start.
 
 set -eu
 
@@ -31,9 +21,6 @@ EVENT=$(cat 2>/dev/null || true)
 field() {
   printf '%s' "$EVENT" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -1
 }
-cwd=$(field cwd)
-: "${cwd:=$PWD}"
-source=$(field source)
 sid=$(field session_id)
 transcript=$(field transcript_path)
 
@@ -42,10 +29,11 @@ mtime() {
   stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0
 }
 
-# Top-level status and taskId of a terminal record, tab-separated; empty when unreadable.
+# Top-level status and taskId of a terminal record, tab-separated; empty when unreadable. -I: without it Python
+# would import modules from the working directory, which can be a cloned repository.
 record_fields() {
   command -v python3 >/dev/null 2>&1 || return 0
-  python3 -c 'import json, sys
+  python3 -I -c 'import json, sys
 try:
     r = json.load(open(sys.argv[1]))
     print("%s\t%s" % (r.get("status") or "", r.get("taskId") or ""))
@@ -62,7 +50,6 @@ task_from_transcript() {
 }
 
 workflow_runs() {
-  [ -n "$sid" ] || return 0
   now=$(date +%s)
   ls -t "$HOME"/.claude/projects/*/"$sid"/subagents/workflows/wf_*/journal.jsonl 2>/dev/null | head -"$MAX_RUNS" |
   while IFS= read -r journal; do
@@ -107,28 +94,11 @@ workflow_runs() {
   done
 }
 
+[ -n "$sid" ] || exit 0
 runs=$(workflow_runs 2>/dev/null || true)
-
-sid8=$(printf '%s' "$sid" | tr -cd 'A-Za-z0-9_-' | cut -c1-8)
-ptr=""
-if [ -n "$sid8" ] && [ -f "$cwd/.claude/handoff-${sid8}.md" ]; then
-  ptr="$cwd/.claude/handoff-${sid8}.md"
-elif [ -f "$cwd/.claude/handoff-current.md" ]; then
-  ptr_sid=$(sed -n 's/^- session:[[:space:]]*\([^[:space:]]*\).*/\1/p' "$cwd/.claude/handoff-current.md" | head -1)
-  if [ -z "$ptr_sid" ] || [ -z "$sid" ] || [ "$ptr_sid" = "$sid" ]; then
-    ptr="$cwd/.claude/handoff-current.md"
-  fi
-fi
-if [ -n "$ptr" ]; then
-  # A cross-reference, not a replay: the engine already has the summary.
-  printf 'segue [%s]: continuing from a prior handoff.\n\n' "${source:-unknown}"
-  sed -n '1,40p' "$ptr"
-fi
-
-if [ -n "$runs" ]; then
-  printf '\nsegue: Workflow runs of this session, resolved from disk now (newer than anything in the card). '
-  printf 'A running one keeps running and reports back with a task notification: do not relaunch it. '
-  printf 'Resume a stale one only after reading its journal: Workflow {scriptPath, resumeFromRunId: <wf id>}.\n'
-  printf '%s\n' "$runs"
-fi
+[ -n "$runs" ] || exit 0
+printf 'segue: Workflow runs of this session, resolved from disk now (newer than anything in the card). '
+printf 'A running one keeps running and reports back with a task notification: do not relaunch it. '
+printf 'Resume a stale one only after reading its journal: Workflow {scriptPath, resumeFromRunId: <wf id>}.\n'
+printf '%s\n' "$runs"
 exit 0
