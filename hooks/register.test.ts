@@ -29,7 +29,7 @@ const GOOD = answered(`<summary>${SUMMARY}</summary>\n<handoff>${CARD}</handoff>
 function world(on: On, reply: Loose = GOOD, { git = true, disk = true, files = {}, state = true, now = () => 0, sessionId = "0123456789abcdef", during, hooks = {} }: World = {}) {
   const seen = {
     files: { ...files } as Record<string, string>, cards: [] as Loose[], prompts: [] as Loose[], requests: [] as Loose[], runs: [] as string[],
-    toasts: [] as string[], logs: [] as string[], builtIn: 0, log: undefined as unknown as Log, version: 0,
+    toasts: [] as string[], logs: [] as string[], builtIn: 0, log: undefined as unknown as Log, version: 0, lasts: [] as unknown[],
   };
   const ran = (exitCode: number, stdout: string) => ({ value: { exitCode, stdout, stderr: "", isStdoutTruncated: false, isStderrTruncated: false } });
   const inside = (path: string) => Object.keys(seen.files).filter(f => f.startsWith(path + "/"));
@@ -62,7 +62,7 @@ function world(on: On, reply: Loose = GOOD, { git = true, disk = true, files = {
     "state.set": async (_$, e) => {
       if (state !== true) return { deny: "the value is too large" };
       if (e.ifVersion !== seen.version) return { value: { isSet: false, version: seen.version } };
-      expect(e.lasts).toBe("transcript");
+      seen.lasts.push(e.lasts);
       seen.version += 1;
       seen.log = JSON.parse(JSON.stringify(e.value));
       return { value: { isSet: true, version: seen.version } };
@@ -425,6 +425,15 @@ test("a record lost with a resume is read back from the conversation, and what w
   await submit($, "Now the release notes, in English, please.");
   const second = await compact($, [...first.messages, agent("Tests are written."), user("Now the release notes, in English, please."), agent("Done.")]);
   expect(logOf(second)).toContain(`[1]\n${TASK}\n\n[2]\n${RULE}\n\n[3]\nNow the release notes, in English, please.`);
+});
+
+// The option is new in Claude Code 2.1.333. An older host drops it, and this is then the one test that fails: the record
+// ends with the process there, and after a resume the log is read back from the conversation.
+test("the engine is asked, at every write, to keep the record with the conversation", async ($, on) => {
+  const seen = world(on);
+  await submit($, TASK);
+  await compact($, [user(TASK), agent("Starting.")]);
+  expect(seen.lasts).toEqual(["transcript", "transcript"]);
 });
 
 test("a record the engine refuses to keep costs the compaction nothing", async ($, on) => {

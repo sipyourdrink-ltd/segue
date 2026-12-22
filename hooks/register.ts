@@ -87,6 +87,8 @@ const HANDOFF_INSTRUCTION =
   "(keep the headings in English):\n" +
   "## Goal and repo — the session's goal in one line, repositories and paths, branch\n" +
   "## Done — `- ✅ <what> — <sha | PR | path>`; with no artefact in the transcript the line is `- ⚠️ unconfirmed: <what>`\n" +
+  "## Results — `- <what>: <its items, each with its value or outcome> — <command or path>`: what the work found out and an open " +
+  "part may need, as it was printed; a list is given whole, the checks that passed too, never as a count or only its failures; or `none`\n" +
   "## In flight — `- ⏳ <what> — <pid n | task <id> | run <wf_id>> · done when <condition> · resume: <command>`; " +
   "the id slot is the process id, background task id or workflow run id the transcript gives; when it gives none, " +
   "omit the slot rather than write that it is missing; or `none`\n" +
@@ -100,8 +102,9 @@ const HANDOFF_INSTRUCTION =
   "Take facts only from the transcript, the previous card, the census and the todos. What is in none of them, leave out.";
 
 const PREVIOUS_CARD_INSTRUCTION =
-  "<previous_card> is the card of the compaction before this one. Its open lines, limits and traps still hold unless the transcript " +
-  "shows otherwise: carry them over, update their state, and leave out only what was finished, withdrawn or proved wrong since.";
+  "<previous_card> is the card of the compaction before this one. Its open lines, results, limits and traps still hold unless the " +
+  "transcript shows otherwise: carry them over, update their state, and leave out only what was finished, withdrawn or proved wrong " +
+  "since. A result stays whole for as long as a part of the plan is open.";
 
 function clip(s: string | undefined, n: number): string {
   if (!s) return "";
