@@ -1,0 +1,7 @@
+{
+  "name": "extractive",
+  "version": "0.0.1",
+  "description": "Benchmark control: a compaction built by string code, without a model. Not for use.",
+  "author": { "name": "Alex Chernysh", "url": "https://github.com/sipyourdrink-ltd" },
+  "license": "Apache-2.0"
+}
