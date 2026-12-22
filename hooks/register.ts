@@ -784,7 +784,7 @@ async function readLog($: Engine, memory: Memory): Promise<{ log: Log; version: 
 // One change to the record; it gives the record as it is afterwards. Changes run one after another. One that the engine
 // does not take stays in memory, and the next change starts from it.
 function changeLog($: Engine, memory: Memory, change: (log: Log) => Log): Promise<Log> {
-  const run = async (): Promise<Log> => {
+  const attempt = async (): Promise<Log> => {
     let why: unknown = "another write kept coming first";
     let next = emptyLog();
     let version: number | undefined;
@@ -808,7 +808,7 @@ function changeLog($: Engine, memory: Memory, change: (log: Log) => Log): Promis
     memory.mine = { log: next, version };
     return next;
   };
-  const done = memory.queue.then(run, run);
+  const done = memory.queue.then(attempt, attempt);
   memory.queue = done.catch(() => undefined);
   return done;
 }
