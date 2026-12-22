@@ -46,6 +46,13 @@ class WorkflowRuns(unittest.TestCase):
         self.terminal.write_text(json.dumps({"status": "completed", "taskId": "w123"}))
         self.assertIn(f"- {RUN} · ended: completed · task w123", self.run_hook())
 
+    def test_a_record_that_is_being_written_is_not_an_end(self):
+        for torn in ("", '{"status": "comp'):
+            self.terminal.write_text(torn)
+            out = self.run_hook()
+            self.assertIn(f"- {RUN} · record not readable yet, look again", out, torn)
+            self.assertNotIn("ended", out, torn)
+
     def test_modules_in_the_working_directory_are_not_imported(self):
         self.terminal.write_text(json.dumps({"status": "completed", "taskId": "w123"}))
         planted = self.cwd / "planted"

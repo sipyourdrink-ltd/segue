@@ -60,13 +60,18 @@ workflow_runs() {
     script=$(ls "$HOME"/.claude/projects/*/"$sid"/workflows/scripts/*-"$run".js 2>/dev/null | head -1 || true)
     if [ -f "$terminal" ]; then
       fields=$(record_fields "$terminal")
-      status=$(printf '%s' "$fields" | cut -f1)
-      task=$(printf '%s' "$fields" | cut -f2)
-      [ -n "$task" ] || task=$(task_from_transcript "$run")
-      out=""
-      [ -n "$task" ] && out=$(ls /tmp/claude-*/*/"$sid"/tasks/"$task".output 2>/dev/null | head -1 || true)
-      printf -- '- %s · ended: %s · task %s · result %s\n' "$run" "${status:-status unknown}" \
-        "${task:-id unknown}" "${out:-in $terminal (field result)}"
+      if [ -n "$fields" ]; then
+        status=$(printf '%s' "$fields" | cut -f1)
+        task=$(printf '%s' "$fields" | cut -f2)
+        [ -n "$task" ] || task=$(task_from_transcript "$run")
+        out=""
+        [ -n "$task" ] && out=$(ls /tmp/claude-*/*/"$sid"/tasks/"$task".output 2>/dev/null | head -1 || true)
+        printf -- '- %s · ended: %s · task %s · result %s\n' "$run" "${status:-status unknown}" \
+          "${task:-id unknown}" "${out:-in $terminal (field result)}"
+        continue
+      fi
+      # The file is there but its JSON did not parse: the run is likely writing it right now. Not said to be over.
+      printf -- '- %s · record not readable yet, look again · journal in %s\n' "$run" "$terminal"
       continue
     fi
     age=$(( (now - $(mtime "$journal")) / 60 ))
