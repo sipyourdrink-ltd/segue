@@ -578,10 +578,11 @@ async function stamp($: Engine): Promise<{ day: string; time: string; zone: stri
   return { day: iso.slice(0, 10), time: iso.slice(11, 19).replace(/:/g, ""), zone: "UTC" };
 }
 
-// A new file, never over an existing one and never through a link left at its name. A host that cannot promise
-// that writes the file plainly.
+// A new file, never over an existing one and never through a link left at its name. `ifVersion: 0` is the engine's
+// promise of that; a host before 2.1.333 does not know it, so the name is looked at first.
 async function create($: Engine, base: string, text: string): Promise<string> {
   for (const path of [`${base}.md`, `${base}-2.md`, `${base}-3.md`]) {
+    if (await fsExists($, path)) continue;
     let r;
     try {
       r = await $.fs.write(path, text, { ifVersion: 0 });

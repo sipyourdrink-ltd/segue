@@ -83,6 +83,9 @@ function world(on: On, reply: Loose = GOOD, { git = true, disk = true, files = {
 const submit = ($: Engine, text: string, kind = "composer", more: Loose = {}) => ($ as Loose).prompt.submit({ text, origin: { kind }, ...more });
 const compact = ($: Engine, messages: readonly SessionMessage[], trigger = "auto", more: Loose = {}): Promise<Got> =>
   ($ as Loose).session.compact({ trigger, messages, ...more });
+// A host before 2.1.333 leaves out the options it does not know: `lasts` of $.state.set, `ifVersion` of $.fs.write.
+// $.session.load came with them.
+const knowsOptions = ($: Engine): boolean => "load" in ($ as Loose).session;
 const section = (prompt: string, tag: string) => (prompt.match(new RegExp(`<${tag}>\\n([\\s\\S]*?)\\n</${tag}>`)) || [])[1] || "";
 const logOf = (r: Got): string => (r.messages.find(m => m.text.startsWith(LOG_HEAD)) || {}).text || "";
 
@@ -122,6 +125,14 @@ test("a card that is there already is not overwritten", async ($, on) => {
   expect(seen.files[CARD_PATH]).toBe("an older card");
   expect(seen.cards[0].path).toBe(CARD_PATH.replace(".md", "-2.md"));
   expect(r.messages[0].text).toContain("01234567-2.md");
+});
+
+test("a card that appears between the look and the write is not overwritten either", async ($, on) => {
+  if (!knowsOptions($)) return;
+  const seen = world(on, GOOD, { files: { [CARD_PATH]: "an older card" }, hooks: { "fs.exists": async () => ({ value: false }) } });
+  await compact($, MESSAGES);
+  expect(seen.files[CARD_PATH]).toBe("an older card");
+  expect(seen.cards[0].path).toBe(CARD_PATH.replace(".md", "-2.md"));
 });
 
 test("a card cut off by the output limit is still written", async ($, on) => {
@@ -433,7 +444,8 @@ test("the engine is asked, at every write, to keep the record with the conversat
   const seen = world(on);
   await submit($, TASK);
   await compact($, [user(TASK), agent("Starting.")]);
-  expect(seen.lasts).toEqual(["transcript", "transcript"]);
+  const lasts = knowsOptions($) ? "transcript" : undefined;
+  expect(seen.lasts).toEqual([lasts, lasts]);
 });
 
 test("a record the engine refuses to keep costs the compaction nothing", async ($, on) => {
@@ -810,7 +822,13 @@ test("secrets are masked in every part of the card, whoever wrote it", async ($,
 
 test("the engine's own detector is used where there is one", async ($, on) => {
   const seen = world(on, GOOD, { hooks: { "session.redact": async (_$: unknown, e: Loose) => ({ value: e.text.replace(/corp-[a-z]+/g, "[engine]") }) } });
-  await compact($, [user("the pass is corp-sesame, the token: expired"), agent("ok")]);
+  try {
+    await compact($, [user("the pass is corp-sesame, the token: expired"), agent("ok")]);
+  } catch (err) {
+    // A host before 2.1.332 has no detector, and its harness refuses a hook on it.
+    if (String(err).includes('"session.redact" is not an event')) return;
+    throw err;
+  }
   expect(seen.cards[0].text).toContain("the pass is [engine], the token: expired");
 });
 
