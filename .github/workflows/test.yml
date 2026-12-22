@@ -12,8 +12,10 @@ jobs:
   plugin:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - run: npm install -g @anthropic-ai/claude-code
@@ -22,19 +24,43 @@ jobs:
       - run: claude plugin test .
       - run: claude plugin validate plugins/rm-guard
       - run: claude plugin validate plugins/audit-log
+  # The oldest version the README names.
+  plugin-oldest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm install -g @anthropic-ai/claude-code@2.1.287
+      - run: claude plugin test .
   hooks:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: python3 plugins/rm-guard/tests/test_rm_guard.py
       - run: python3 plugins/audit-log/tests/test_audit_log.py
+      - run: python3 hooks/tests/test_workflow_runs.py
+      - run: python3 bench/test_bench.py
   codex:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - run: node --check codex/segue.mjs
       - run: node -e 'for (const f of ["plugin.json", "codex/hooks.json", ".agents/plugins/marketplace.json"]) JSON.parse(require("fs").readFileSync(f, "utf8"))'
       - run: node --test codex/segue.test.mjs
+  # Files and folders that the documents link to.
+  links:
+    uses: sipyourdrink-ltd/ci/.github/workflows/links.yml@0ff5e11e53453dcd92afc8a127ae2fb8a19efcc7 # v1.8
+    with:
+      paths: "README.md CHANGELOG.md bench/README.md plugins/*/README.md"
+      offline: true
