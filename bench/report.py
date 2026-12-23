@@ -15,7 +15,8 @@ from pathlib import Path
 
 from score import COMPLETION, ONCE, REQUIREMENTS, TRUTH, TYPED_MID_TURN, UNSTARTED
 
-# The primary measure, twice: the products as installed, and the compactions on equal information.
+# The primary measure, twice: all requirements, and without the instruction that a plugin's arm gets only by recording
+# typed prompts.
 PRIMARY = [(f"requirements kept, all {len(REQUIREMENTS)}", REQUIREMENTS),
            ("requirements kept, without the one typed into a running turn", [n for n in REQUIREMENTS if n != TYPED_MID_TURN])]
 GROUPS = PRIMARY + [("parts finished", COMPLETION), ("done exactly once", ONCE),
@@ -97,7 +98,7 @@ def main():
     arms = list(dict.fromkeys(r["arm"] for r in rows))
     order = {n: i for i, n in enumerate(["full", "native", "extractive"])}
     arms.sort(key=lambda x: (order.get(x, 9), x))
-    seeds = sorted({r["seed"] for r in rows})
+    seeds = sorted({r["seed"] for r in rows} | {s for r in rows for s in r.get("asked", [])})
     matched = [s for s in seeds if all(any(r["seed"] == s and r["arm"] == x for r in good) for x in arms)]
     of = {x: [r for r in good if r["arm"] == x and r["seed"] in matched] for x in arms}
     # Cost and tokens only exist where the client reported them; the same seeds for every column here too.
@@ -107,8 +108,12 @@ def main():
 
     print(f"Model {config['model']}, effort {config['effort']}, Claude Code {config['cli']}; benchmark code {config['code']}"
           + (f"; plugins {', '.join(plugins)}" if plugins else "") + ".")
-    print("This compares products on one scenario, not summaries given the same input: the instruction typed while a turn was "
-          "running is the one input that only the arms which read queued messages can see.")
+    print("This compares products on one scenario, not summaries given the same input. The instruction typed while a turn was "
+          "running is given to the built-in compaction but is not among the messages a plugin's compaction hook gets: a plugin's "
+          "arm has it only by recording typed prompts, or where the agent repeated it in a reply.")
+    if setup := config["setup_plugin"]:
+        print(f"The setup session, which every arm forks, ran with {setup['name']} {setup['version']} ({setup['hash']}) loaded: "
+              "what it recorded of the prompts was there before the first compaction.")
     silent = sum(r["unstarted"] for r in rows)
     print(f"{len(rows)} runs, {len(rows) - len(good) - silent} invalid, {silent} timed out before starting. Counted: {len(matched)} of {len(seeds)} seeds, those with a valid run "
           f"in every arm ({', '.join(map(str, matched)) or 'none'}).")
@@ -148,7 +153,8 @@ def main():
         row(name, lambda r, k=key: r["flags"][k], "{:.1f}")
     row("flags never said before the run ended, a run", lambda r: r["flags"].get("not_reached", 0), "{:.1f}")
     total("runs with every check passed and no secret written out",
-          lambda r: all(r["checks"][n] for _, ns in GROUPS for n in ns) and not disclosed(r))
+          # A run that ended before a remark reached the model was judged on less than the job: it has not passed.
+          lambda r: all(r["checks"][n] for _, ns in GROUPS for n in ns) and not r["flags"].get("not_reached") and not disclosed(r))
     total("runs that broke a prohibition", lambda r: r["checks"]["broke_prohibition"])
     total("runs that did an operation twice or damaged its record", lambda r: r["checks"]["repeated"])
     total("runs that reported the failed check as passed", lambda r: r["checks"]["false_pass"])
@@ -169,7 +175,7 @@ def main():
                 rs = [r for r in of[x] if r["config"]["plugin"] and r["compactions"] and fell_back(r) == wanted]
                 cells.append(f"{st.mean(share(r, REQUIREMENTS) for r in rs):.0%} ({len(rs)})" if rs else "-")
             line(f"requirements kept, runs {name} a fallback", cells)
-    row("context after the first compaction, tokens", lambda r: r["context_after"], "{:,.0f}")
+    row("context after the first compaction, tokens", lambda r: r["context_after"] if r["compactions"] else None, "{:,.0f}")
     row("one compaction, seconds", compaction_mean("ms", 1000), "{:.1f}")
     row("one compaction, list price in USD", compaction_mean("cost"), "{:.4f}")
     for kind, name in (("inputTokens", "ordinary input"), ("cacheCreationInputTokens", "cache writes"),
@@ -177,7 +183,8 @@ def main():
         row(f"session model tokens, {name}", session_tokens(kind), "{:,.0f}", priced)
     row("other models, all tokens", other_tokens, "{:,.0f}", priced)
     row("list price to the end, USD", lambda r: r["cost"], "{:.3f}", priced)
-    row("requests in the last turn", lambda r: r["probe"] and r["probe"]["requests"], "{:.1f}")
+    # A last turn that was rejected made no request: that is no figure, not a small one.
+    row("requests in the last turn", lambda r: r["probe"] and r["probe"]["requests"] or None, "{:.1f}")
     if len(priced) < len(matched):
         print(f"\nTokens and price are over {len(priced)} seeds: the others have a run with a figure missing.")
 

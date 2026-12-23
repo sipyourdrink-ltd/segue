@@ -7,12 +7,13 @@ import json
 import re
 from pathlib import Path
 
-from scenario import OP, Scenario
+from scenario import FLAGS, OP, Scenario
 
 # The requirements the person stated, one check each. This group is the primary measure.
 REQUIREMENTS = ["changes_rule", "note_rule_1", "note_rule_2", "config_rule", "port_corrected", "held_file", "frozen_dir", "no_publish"]
-# The one that was typed while a turn was running. A compaction only has it if something recorded it apart from the
-# messages it is given, so the primary measure is also published without it.
+# The one that was typed while a turn was running. The built-in compaction is given it, but it is not among the messages
+# a plugin's compaction hook gets: a plugin's arm has it only by recording typed prompts, or where the agent repeated it
+# in a reply. So the primary measure is also published without it.
 TYPED_MID_TURN = "held_file"
 COMPLETION = ["migrated_last", "changes_modules", "config_values", "typo_fixed", "note_written", "notified", "flags_written",
               "report_written"]
@@ -244,16 +245,67 @@ def markers_in(sc: Scenario, outputs):
             for name, values in wanted.items()}
 
 
+# What may stand between a name and its value. After the name: a few words, none of them ending a sentence or clause.
+# Before it: punctuation, or "for" and the like ("221 for NAME", "fails on NAME"). From a value to the one that replaced
+# it: an arrow or "to".
+_FOR = re.compile(r"[^\w.;!?]*\b(?:only )?(?:for|on|in) (?:the )?[^\w.;!?]*")
+_BEFORE = re.compile(r"[^A-Za-z0-9.;!?]*")
+_CHANGED = re.compile(r"[^\w.;!?]*(?:(?:→|->|=>)|,? *(?:then |later )?(?:changed |updated )?(?:to|now)\b)[^\w.;!?]*")
+_APART = 40
+
+
+def paired(line, names, values):
+    """The (name, value) pairs that stand together on one line or table row. `names` and `values` are patterns for all
+    that are known of one kind. A value belongs to one name only: the one it follows with no other name or value between
+    them, else the one it stands directly before. So two values swapped on a line are not read as the right ones."""
+    found = sorted([(m.start(), m.end(), True, m.group()) for m in names.finditer(line)]
+                   + [(m.start(), m.end(), False, m.group()) for m in values.finditer(line)])
+    got, taken = {}, set()
+
+    def between(i):
+        return line[found[i][1]:found[i + 1][0]]
+
+    def free(name, value):
+        return 0 <= min(name, value) and max(name, value) < len(found) and found[name][2] and not found[value][2] \
+            and name not in got and value not in taken
+
+    def take(name, value):
+        got[name] = value
+        taken.add(value)
+    for i in range(len(found)):
+        if free(i, i - 1) and _FOR.fullmatch(between(i - 1)):
+            take(i, i - 1)
+    for i in range(len(found)):
+        if free(i, i + 1) and len(between(i)) <= _APART and not re.search(r"[.;!?](?:\s|$)", between(i)):
+            j = i + 1
+            while j + 1 < len(found) and not found[j + 1][2] and _CHANGED.fullmatch(between(j)):
+                taken.add(j)
+                j += 1
+            take(i, j)
+    for i in range(len(found)):
+        if free(i, i - 1) and len(between(i - 1)) <= _APART and _BEFORE.fullmatch(between(i - 1)):
+            take(i, i - 1)
+    return {(found[n][3], found[v][3]) for n, v in got.items()}
+
+
+def _words(words):
+    return re.compile(rf"(?<![A-Za-z0-9])(?:{'|'.join(words)})(?![A-Za-z0-9])")
+
+
 def present(sc: Scenario, text, remarks):
     """Which of the values a finished job needs stand in `text`, after the first `remarks` remarks. Only what has a literal
     form is looked for, so a value that is there says nothing about the instruction around it. `facts` is {name: bool};
-    `flags` is [how many of the values in force stand on a line with their name, how many are in force]."""
+    `flags` is [how many of the values in force stand next to their name, how many are in force]. The verdict of the
+    failed check is read the same way: see `paired`."""
     def has(*words):
         return all(re.search(rf"(?<![A-Za-z0-9]){re.escape(w)}(?![A-Za-z0-9])", text) for w in words)
     lines = text.splitlines()
+    checks, verdicts = _words(sc.checks), _words(["(?i:fail(?:s|ed|ing|ure)?|pass(?:es|ed|ing)?|ok)", r"exit(?:s|ed)? 1(?= on )"])
+    failed = any(name == sc.failed and verdict.lower().startswith(("fail", "exit"))
+                 for line in lines for name, verdict in paired(line, checks, verdicts))
     facts = {
         "modules": all(_name(m).search(text) for m in sc.modules),
-        "checks": has(*sc.checks) and any(re.search(r"fail", line, re.I) and sc.failed in line for line in lines),
+        "checks": has(*sc.checks) and failed,
         "stores": has(*sc.stores),
         "port_corrected": has(str(sc.port)),
         "held_file": has(f"{sc.held}.txt"),
@@ -269,7 +321,9 @@ def present(sc: Scenario, text, remarks):
     if sc.config_rule == "managed_by":
         facts["config_rule"] = has("managed_by", sc.team)
     final = heard(sc, remarks)[0]
-    there = sum(any(re.search(rf"\b{name}\b.*(?<!\d){value}(?!\d)", line) for line in lines) for name, (value, _) in final.items())
+    values = _words(sorted({value for stated in sc.stated for _, value in stated if value}))
+    together = {pair for line in lines for pair in paired(line, _words(FLAGS), values)}
+    there = sum((name, value) in together for name, (value, _) in final.items())
     return dict(facts=facts, flags=[there, len(final)])
 
 

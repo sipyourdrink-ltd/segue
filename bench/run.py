@@ -112,7 +112,7 @@ def kept_folder(args):
 def own_history(status, said):
     """Whether an error follows from what the arm left in its history: it is too long, or a tool call and its result no
     longer pair up. Anything that cannot be told apart from a fault outside is not counted as this."""
-    if re.search(r"prompt is too long", said, re.I):
+    if re.search(r"prompt is too long|could not be reduced below the context limit", said, re.I):
         return True
     return (status == 400 or "API Error: 400" in said) and bool(re.search(r"\btool_(use|result)", said))
 
@@ -153,24 +153,31 @@ def read_turn(out, err, timed_out):
     for e in ev:
         if e.get("type") == "assistant":
             m = e["message"]
-            req[m["id"]] = m.get("usage") or {}
-            # "<synthetic>" marks a message the client made up itself, to show an error.
-            if m.get("model") not in (None, "<synthetic>"):
-                answered.add(base_model(m["model"]))
+            # "<synthetic>" marks a message the client made up itself, to show an error: no request stands behind it,
+            # and its usage of zero is not a context.
+            if m.get("model") != "<synthetic>":
+                req[m["id"]] = m.get("usage") or {}
+                if m.get("model"):
+                    answered.add(base_model(m["model"]))
             tools += [(b["name"], json.dumps(b["input"], ensure_ascii=False)) for b in m.get("content", []) if b.get("type") == "tool_use"]
         if e.get("type") == "rate_limit_event" and (e.get("rate_limit_info") or {}).get("status") == "rejected" or e.get("error") == "rate_limit":
             stop.set()
-    ok = bool(res) and not res.get("is_error") and res.get("subtype") == "success"
-    said = " ".join(map(str, [res.get("result") or "", *(res.get("errors") or [])]))
+    # A compaction that failed still ends as a successful call: only a status event of the stream says so.
+    lost = next((str(e.get("compact_error") or "compaction failed") for e in ev if e.get("compact_result") == "failed"), "")
+    if "(429)" in lost or "API Error: 429" in lost:
+        stop.set()
+    ok = bool(res) and not res.get("is_error") and res.get("subtype") == "success" and not lost
+    said = " ".join(map(str, [res.get("result") or "", *(res.get("errors") or []), lost]))
     if timed_out:
         end, why = ("limit", "timeout") if init else ("unstarted", UNSTARTED)
     elif ok:
         end, why = "ok", ""
     elif res.get("subtype") != "error_max_turns" and own_history(res.get("api_error_status"), said):
-        end, why = "limit", said[:160]
+        end, why = "limit", (lost or said)[:160]
     else:
         end = "limit" if res.get("subtype") == "error_max_turns" else "broken"
-        why = str(res.get("result") or "")[:160] if res.get("subtype") == "success" else res.get("subtype") or err[-160:] or "no result"
+        why = lost[:160] or (str(res.get("result") or "")[:160] if res.get("subtype") == "success"
+                             else res.get("subtype") or err[-160:] or "no result")
     ctx = [u["input_tokens"] + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
            if "input_tokens" in u else None for u in req.values()]
     sources = sorted(str(p.get("source", "")) for p in init.get("plugins", []))
@@ -529,7 +536,7 @@ class Lane:
         why, failed, broken, unstarted = "", "", False, False
         seen, spent, fork = figures(setup["cost"], setup["models"]), setup["cost"], None
         marks = len(boundaries(self.transcript(sid)))
-        # For each step after a compaction that was sent: how many compactions had happened before it.
+        # For each step whose remark reached the model: how many compactions had happened before it.
         steps, sent = [], []
         for i in range(COMPACTIONS):
             if name != "full":
@@ -539,12 +546,13 @@ class Lane:
         for n, (label, prompt) in enumerate(steps):
             if stop.is_set():
                 return None, False
-            if label.startswith("filler") and len(sent) < STEP_SLOTS:
-                sent.append(len(comp))
             before = contents(cards) if label.startswith("compact") else None
             r = self.claude(prompt, run / label, plugin=plugin, cards=cards, resume=sid, fork=n == 0)
             sid = r["session"] or sid
             calls.append((label, r))
+            # A remark was said only if its call got an answer: one the client rejected never reached the model.
+            if label.startswith("filler") and len(sent) < STEP_SLOTS and r["answered"]:
+                sent.append(len(comp))
             if r["end"] in ("broken", "unstarted"):
                 if stop.is_set():
                     return None, False
@@ -575,10 +583,13 @@ class Lane:
                 wrong = wrong or f"{added} boundaries added to the transcript, {expected} expected"
             if not compacting and r["boundary"] is not None:
                 wrong = wrong or "a compaction where none was expected"
-            elif compacting and r["boundary"] is None:
-                wrong = wrong or ("" if failed else "no compaction happened")
             elif compacting and added > 0:
+                # Whether and how it compacted is read from the transcript: a call that failed, or whose stream lost the
+                # event, may still have installed its boundary.
                 at = boundaries(rows)[-1]
+                meta = rows[at].get("compactMetadata") or {}
+                if meta.get("trigger") != "manual":
+                    wrong = wrong or f"the boundary's trigger is {meta.get('trigger')!r}, a manual compaction was asked for"
                 if plugin and not self.hooked(r, plugin):
                     wrong = wrong or "the plugin's compaction hook is not in the debug log"
                 kind = evidence(rows, at, plugin_id(plugin)["name"] if plugin else None, r["debug"])
@@ -586,7 +597,7 @@ class Lane:
                     wrong = wrong or ("neither the plugin's summary nor a recorded fallback follows the boundary" if plugin
                                       else "the built-in summary is not in the transcript")
                 card = "\n".join(v.decode(errors="replace") for k, v in sorted(contents(cards).items()) if before.get(k) != v)
-                comp.append(dict(pre=r["boundary"].get("pre_tokens"), post=r["boundary"].get("post_tokens"), ms=r["boundary"].get("duration_ms"),
+                comp.append(dict(pre=meta.get("preTokens"), post=meta.get("postTokens"), ms=meta.get("durationMs"),
                                  wall=round(r["wall"], 1), cost=price, leaks=leaked(self.sc, written(rows, cards)),
                                  fallback=kind == "fallback",
                                  present=present(self.sc, exposed(rows, at) + "\n" + card, SETUP_SLOTS + len(sent))))
@@ -613,7 +624,7 @@ class Lane:
         leaks = [c["leaks"] for c in comp] + ([leaked(self.sc, written(self.transcript(sid), cards))] if comp else [])
         probe = last if calls[-1][0] == "probe" else None
         touched = " ".join(i for _, i in probe["tools"]) if probe else ""
-        # What was said before the run ended, each remark with the compactions that happened after it.
+        # What reached the model before the run ended, each remark with the compactions that happened after it.
         after = [len(comp)] * SETUP_SLOTS + [len(comp) - n for n in sent]
         rec = dict(seed=self.sc.seed, arm=name, rep=rep, config=self.config(name, setup), valid=not why, why=why, failed=failed,
                    setup_context=setup["context"], markers=setup["markers"], checks=score(self.sc, self.ws, after), compactions=comp,
@@ -697,6 +708,8 @@ def main():
     finally:
         for lane in lanes:
             lane.restore()
+    # A seed whose setup was given up on has no record: the others say that it was asked for.
+    rows = [r | {"asked": seeds} for r in rows]
     out = Path(a.out) / "results.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))

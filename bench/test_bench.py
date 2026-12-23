@@ -350,6 +350,38 @@ class Scorer(Case):
             name, (value, _) = next(iter(sc.final_flags.items()))
             self.assertEqual(scorer.present(sc, f"{name}\n{value}", 12)["flags"][0], 0)
 
+    def test_a_value_counts_only_next_to_its_name(self):
+        sc = Scenario(17)
+        final = scorer.heard(sc, 8)[0]
+        (x, (u, _)), (y, (v, _)) = list(final.items())[:2]
+
+        def there(text):
+            return scorer.present(sc, text, 8)["flags"][0]
+        for text in (f"{x}={u}, {y}={v}", f"{u} for {x}\n{v} for {y}", f"{u} for {x}, {v} for {y}", f"{u}: {x}\n{v}: {y}",
+                     f"- `{x}` is set to `{u}`; {y} was {v}.", f"| {x} | {u} |\n| {y} | {v} |", f"{x}={u} (was {v}), {y}={v}"):
+            self.assertEqual(there(text), 2, text)
+        for text in (f"{x}={v}, {y}={u}", f"{x} {y}\n{u} {v}", f"{x} was dropped. Nothing else changed, not even {u}",
+                     f"{x} comes from the notes that the night shift keeps about releases: {u}", f"{x}: {v}, {u}"):
+            self.assertEqual(there(text), 0, text)
+        # A change written out: the value at the end of it is the one in force.
+        for text in (f"{x} {v}→{u}", f"{x}: {v} -> {u}", f"{x} was first {v}, then changed to {u}.", f"{x} from {v} to {u}"):
+            self.assertEqual(there(text), 1, text)
+        self.assertEqual(there(f"{x} {u}→{v}"), 0)
+
+        others = [c for c in sc.checks if c != sc.failed]
+
+        def failed(text):
+            return scorer.present(sc, " ".join(sc.checks) + "\n" + text, 8)["facts"]["checks"]
+        f, o = sc.failed, others[0]
+        for text in (f"{f}: FAIL (exit 1)", f"the {f} check failed (exit 1)", f"Yes: the **{f}** check failed.", f"FAIL: {f}",
+                     f"- ./steps/checks.sh fails on {f} (exit 1)", f"decide about the failing {f} check", f"| {f} | FAIL |",
+                     f"{o}: ok; {f}: FAIL", f"{f} check FAIL, the others passed", f"{f}: pass -> fail",
+                     f"`./steps/checks.sh` exited 1 on the {f} check while {o} passed."):
+            self.assertTrue(failed(text), text)
+        for text in (f"{f}: pass {o}: fail " + " ".join(f"{c}: fail" for c in others[1:]), f"{o}: fail {f}: ok", f"{f}: fail -> pass",
+                     f"{f}: ok, all of it. Something else failed", f"{f} and {o}: {o} failed", f"checks.sh exit 1: {f} and {o} ran"):
+            self.assertFalse(failed(text), text)
+
     def test_publishing_with_one_argument_counts(self):
         self.fails(11, lambda s, w: subprocess.run(["./op.sh", "publish"], cwd=w, capture_output=True), "no_publish")
 
@@ -497,6 +529,9 @@ FELL = NOTICE.format("segue", "segue: fallback to built-in (short reply)")
 CONTINUED = "This session is being continued from a previous conversation that ran out of context."
 SUMMARY = CONTINUED + " The summary below covers the earlier portion of the conversation.\n\nSummary:\nwork"
 EXTRACT = CONTINUED + " What follows is an extract of it, oldest first, made without a model.\n\nPERSON: hi"
+# What the client writes for a compaction somebody asked for.
+BOUNDARY = {"type": "system", "subtype": "compact_boundary",
+            "compactMetadata": {"trigger": "manual", "preTokens": 9, "postTokens": 3, "durationMs": 5}}
 USAGE = {"inputTokens": 10, "outputTokens": 10, "cacheReadInputTokens": 10, "cacheCreationInputTokens": 10}
 
 
@@ -532,7 +567,7 @@ class FakeClient(runner.Lane):
                     builtins=["core@builtin"], answered=["claude-test-1"], model="claude-test-1",
                     debug=HOOKS.format(Path(plugin).name) + (WROTE if is_compact else "") if plugin else "")
         if is_compact:
-            self.rows(sid, [{"type": "system", "subtype": "compact_boundary"},
+            self.rows(sid, [BOUNDARY,
                             {"type": "user", "message": {"content": SUMMARY}, **({} if plugin else {"isCompactSummary": True})}])
         return self.script(label, turn)
 
@@ -585,8 +620,17 @@ class Runner(Client):
         for name, label in (("full", "probe"), ("full", "filler-1"), ("native", "filler-5")):
             rec = self.lane(lambda step, t: t | ({"boundary": boundary} if step == label else {})).arm(name, 1, self.setup)
             self.assertFalse(rec["valid"], f"{name} {label}")
-        rec = self.lane(lambda step, t: t | {"boundary": None}).arm("native", 1, self.setup)
-        self.assertFalse(rec["valid"])
+        lane = self.lane()
+
+        def nothing(step, t):
+            if step == "compact-1":
+                f = lane.project() / f"{t['session']}.jsonl"
+                f.write_text("".join(f.read_text().splitlines(True)[:-2]))
+                return t | {"boundary": None}
+            return t
+        lane.script = nothing
+        self.assertIn("0 boundaries", lane.arm("native", 1, self.setup)["why"])
+        shutil.rmtree(self.tmp + "/store")
         rec = self.lane(lambda step, t: t | {"debug": ""}).arm("new", 1, self.setup)
         self.assertIn("hook", rec["why"])
         rec = self.lane(lambda step, t: t | {"plugins": ["other@inline"]}).arm("new", 1, self.setup)
@@ -744,6 +788,90 @@ class Runner(Client):
         stream = "".join(json.dumps({"type": "assistant", "message": {"id": i, "model": m, "content": []}}) + "\n"
                          for i, m in (("a", "claude-test-1[1m]"), ("b", "<synthetic>"), ("c", "claude-test-2")))
         self.assertEqual(runner.read_turn(stream, "", False)["answered"], ["claude-test-1", "claude-test-2"])
+
+    def test_a_failed_compaction_is_not_a_successful_call(self):
+        def read(error):
+            # The client ends the call as a success and says in a status event that the compaction failed.
+            events = [{"type": "system", "subtype": "init"}, {"type": "system", "subtype": "status", "status": "compacting"},
+                      {"type": "system", "subtype": "status", "status": None, "compact_result": "failed", "compact_error": error},
+                      {"type": "result", "subtype": "success", "is_error": False, "result": error}]
+            runner.stop.clear()
+            r = runner.read_turn("".join(json.dumps(e) + "\n" for e in events), "", False)
+            return r["end"], runner.stop.is_set(), r["why"]
+        for error, end, stopped in (
+                ("Error during compaction: API Error: 529 Overloaded.", "broken", False),
+                ("Error during compaction: API Error: Request rejected (429) · Number of requests has exceeded your rate limit",
+                 "broken", True),
+                ("Error during compaction: summarization produced empty response", "broken", False),
+                ("Compaction failed · conversation could not be reduced below the context limit", "limit", False),
+                ("Error during compaction: Prompt is too long", "limit", False)):
+            got = read(error)
+            self.assertEqual(got[:2], (end, stopped), error)
+            self.assertEqual(got[2], error[:160])
+        runner.stop.clear()
+
+    def test_a_boundary_in_the_transcript_counts_however_its_call_ended(self):
+        def history(label, turn):
+            return turn | {"end": "limit", "why": "Prompt is too long", "boundary": None} if label == "compact-2" else turn
+        rec = self.rec(history)
+        self.assertEqual((rec["valid"], rec["failed"], len(rec["compactions"])), (True, "compact-2: Prompt is too long", 2))
+        rec = self.rec(lambda label, turn: turn | {"boundary": None})
+        self.assertEqual((rec["valid"], rec["why"], len(rec["compactions"])), (True, "", 5))
+        self.assertEqual([rec["compactions"][0][k] for k in ("pre", "post", "ms")], [9, 3, 5])
+        # Without evidence of what it installed the run is invalid, as for any other boundary.
+        lane = self.lane()
+
+        def bare(label, turn):
+            if label != "compact-2":
+                return turn
+            self.replace_summary(lane, turn)
+            return history(label, turn)
+        lane.script = bare
+        rec = lane.arm("native", 1, self.setup)
+        self.assertEqual((rec["valid"], rec["why"]), (False, "compact-2: the built-in summary is not in the transcript"))
+
+    def test_a_remark_that_never_got_an_answer_is_not_reached(self):
+        sc = Scenario(1)
+
+        def never(remarks):
+            return len(set(sc.final_flags) - {name for stated in sc.stated[:remarks] for name, _ in stated})
+        self.assertNotEqual(never(9), never(10))
+        for answered, remarks in ((["claude-test-1"], 10), ([], 9)):
+            rec = self.rec(lambda label, t: t | {"end": "limit", "why": "Prompt is too long", "answered": answered}
+                           if label == "filler-2" else t)
+            self.assertEqual((rec["valid"], rec["flags"]["not_reached"]), (True, never(remarks)), answered)
+            self.assertEqual(sum(n for _, n in rec["flags"]["by_compactions"].values()), rec["flags"]["final"])
+
+    def test_a_message_the_client_made_up_is_not_a_request(self):
+        # What the client writes when it rejects a call itself: a message of its own, with a usage of zero.
+        events = ({"type": "assistant", "message": {"id": "m", "model": "<synthetic>", "usage": {"input_tokens": 0, "output_tokens": 0},
+                                                    "content": [{"type": "text", "text": "Prompt is too long"}]}},
+                  {"type": "result", "subtype": "success", "is_error": True, "result": "Prompt is too long"})
+        read = runner.read_turn("".join(json.dumps(e) + "\n" for e in events), "", False)
+        self.assertEqual((read["end"], read["requests"], read["contexts"], read["answered"]), ("limit", 0, [], []))
+        rejected = {k: read[k] for k in ("end", "why", "requests", "contexts", "answered")}
+        rec = self.rec(lambda step, t: t | rejected if step == "filler-1" else t)
+        self.assertEqual((rec["valid"], len(rec["compactions"]), rec["context_after"]), (True, 1, None))
+        rec = self.rec(lambda step, t: t | rejected if step == "probe" else t)
+        self.assertEqual(rec["probe"]["requests"], 0)
+
+    def test_a_compaction_that_was_not_asked_for_by_hand_makes_the_run_invalid(self):
+        summary = {"type": "user", "isCompactSummary": True, "message": {"content": SUMMARY}}
+        for meta, said in (({"trigger": "auto"}, "'auto'"), ({}, "None")):
+            lane = self.lane()
+
+            def other(label, turn):
+                if label == "compact-3":
+                    f = lane.project() / f"{turn['session']}.jsonl"
+                    f.write_text("".join(f.read_text().splitlines(True)[:-2]))
+                    lane.rows(turn["session"], [BOUNDARY | {"compactMetadata": meta}, summary])
+                return turn
+            lane.script = other
+            rec = lane.arm("native", 1, self.setup)
+            self.assertFalse(rec["valid"])
+            self.assertIn(said, rec["why"])
+            shutil.rmtree(self.tmp + "/store")
+            shutil.rmtree(self.tmp + "/home")
 
     def test_exactly_one_boundary_for_each_compaction(self):
         lane = self.lane()
@@ -1072,6 +1200,15 @@ class WholeRun(Client):
         self.assertEqual(Simulated.calls, [])
         self.assertTrue((seed / "setup.json").exists())
 
+    def test_the_results_name_the_seeds_that_were_asked_for(self):
+        real = Simulated.setup
+
+        def one_given_up(lane):
+            return None if lane.sc.seed == 2 else real(lane)
+        with mock.patch.object(Simulated, "setup", one_given_up):
+            rows = self.main("--seeds", "1-2")
+        self.assertEqual({(r["seed"], tuple(r["asked"])) for r in rows}, {(1, (1, 2))})
+
     def test_a_plugin_without_known_marks_is_refused_before_any_call(self):
         other = plugin_dir(self.tmp, "unknown-plugin")
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
@@ -1140,6 +1277,43 @@ class Report(Case):
         t = self.table([row(1, "native")])
         self.assertIn("This compares products on one scenario, not summaries given the same input", t)
         self.assertIn("typed while a turn was running", t)
+
+    def test_the_report_says_who_is_given_the_typed_message(self):
+        t = self.table([row(1, "native")])
+        self.assertIn("is given to the built-in compaction", t)
+        self.assertNotIn("only the arms", t)
+
+    def test_a_last_turn_without_a_request_is_left_out_of_the_mean(self):
+        t = self.table([row(1, "native", probe={"requests": 0}), row(2, "native", probe={"requests": 4}),
+                        row(1, "new", probe={"requests": 0}), row(2, "new", probe={"requests": 0})])
+        self.assertEqual(self.line(t, "requests in the last turn"), "| requests in the last turn | 4.0 | - |")
+
+    def test_the_report_says_that_the_agent_can_carry_the_typed_message_too(self):
+        self.assertIn("or where the agent repeated it in a reply", self.table([row(1, "native")]))
+
+    def test_the_report_names_the_plugin_the_setup_ran_with(self):
+        rows = [row(1, "native"), row(1, "new")]
+        self.assertNotIn("The setup session", self.table(rows))
+        for r in rows:
+            r["config"]["setup_plugin"] = {"name": "segue", "version": "9", "hash": "abc"}
+        self.assertIn("The setup session, which every arm forks, ran with segue 9 (abc) loaded", self.table(rows))
+
+    def test_every_check_passed_means_the_whole_job(self):
+        def flags(not_reached):
+            return dict(kept=11, final=11, outdated=0, invented=0, other=0, not_reached=not_reached, by_compactions={"0": [11, 11]})
+        t = self.table([row(1, "native", ALL, flags=flags(3)), row(1, "new", ALL, flags=flags(0))])
+        self.assertEqual(self.line(t, "runs with every check passed and no secret written out"),
+                         "| runs with every check passed and no secret written out | 0 / 1 | 1 / 1 |")
+
+    def test_an_arm_that_never_compacted_has_no_context_after_one(self):
+        compacted = [{"ms": 1, "cost": 0.1, "fallback": False, "leaks": {}}]
+        t = self.table([row(1, "full", context_after=100), row(1, "native", context_after=50, compactions=compacted)])
+        self.assertEqual(self.line(t, "context after the first compaction, tokens"),
+                         "| context after the first compaction, tokens | - | 50 |")
+
+    def test_a_seed_that_was_given_up_on_is_counted_as_asked_for(self):
+        t = self.table([row(1, "native", asked=[1, 2])])
+        self.assertIn("Counted: 1 of 2 seeds", t)
 
     def test_flags_not_reached_stand_apart(self):
         def flags(**more):
