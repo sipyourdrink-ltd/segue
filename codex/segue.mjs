@@ -188,14 +188,22 @@ function linesOf(text) {
 
 const metaOf = lines => lines.find(l => l.type === "session_meta")?.payload || {};
 
-// A session's rollout: what it says of the session, its lines, and the id of an earlier part that could not be read.
+// A session's rollout: what it says of the session, its lines, the id of an earlier part that could not be read, and how
+// far it was read.
 function rollout(path) {
   if (!path || !existsSync(path)) return { meta: {}, lines: [], missing: "" };
-  const own = linesOf(readFileSync(path, "utf8"));
+  const data = readFileSync(path, "utf8");
+  const own = linesOf(data);
   const meta = metaOf(own);
   const { lines, missing } = inherited(path, meta, new Set());
-  return { meta, lines: [...lines, ...own], missing };
+  const reach = { file: basename(path), bytes: data.length, at: String(own.at(-1)?.timestamp || "") };
+  return { meta, lines: [...lines, ...own], missing, reach };
 }
+
+// Whether a card read at least as much of its session as the one before it. One rollout only grows. Another one, of a
+// session taken back to an earlier turn, can be shorter and newer: there the time of the last line decides. A pointer
+// that says nothing of this gives way.
+const covers = (mine, theirs) => !theirs || (mine.file === theirs.file ? mine.bytes >= theirs.bytes : mine.at >= theirs.at);
 
 // A fork, and a session taken back to an earlier turn, get a rollout of their own that begins where another one stood at
 // a given byte. What was said up to there is in that other file only, and it can begin in a third one the same way.
@@ -323,7 +331,7 @@ function sorted(p) {
       if (rest.trim()) (INJECTED.test(rest) ? host : mine).push(rest);
     }
   });
-  return { all, host: host.join("\n"), mine: mine.join("\n"), isHeartbeat, isNoted: Boolean(kinds) };
+  return { all, host: host.join("\n"), mine: mine.join("\n"), isHeartbeat };
 }
 
 // Codex records what was typed as its own event: item_completed/UserMessage in paginated history, user_message in
@@ -356,11 +364,63 @@ function recordOf(l) {
   };
 }
 
-// A turn begins where a message comes in, the user's or another agent's.
+// What another agent sends to be acted on can stand in an assistant message, as the only part of it, in JSON.
+function isAgentNote(content) {
+  if (content?.length !== 1 || !["input_text", "output_text"].includes(content[0].type)) return false;
+  try {
+    const c = JSON.parse(content[0].text);
+    return [c.author, c.recipient, c.content].every(x => typeof x === "string") && typeof c.trigger_turn === "boolean";
+  } catch (_) { return false; }
+}
+
+// A turn begins where Codex counts an instruction turn: a message of the user's, or one from another agent. Legacy
+// history also has an event named agent_message, which is the agent's own reply.
 function startsTurn(u) {
-  if (!u.sent) return u.line.payload.type === "agent_message";
+  if (!u.sent) {
+    const { type, payload: p } = u.line;
+    if (type === "inter_agent_communication") return true;
+    return type === "response_item" && (p.type === "agent_message" || (p.role === "assistant" && isAgentNote(p.content)));
+  }
   const { item, typed, legacy } = u.sent;
   return Boolean(typed || legacy || (item && (item.mine || item.hasImage || item.isHeartbeat)));
+}
+
+const FORMS = ["typed", "legacy", "item"];
+
+// The submissions that may still get another record, found by the kind of record they lack, their turn and their text:
+// to walk all of them for each record would take the square of their number.
+function pairing() {
+  const lists = new Map();
+  const slot = (form, turn, key) => `${form}\n${turn}\n${key}`;
+  return {
+    clear: () => lists.clear(),
+    // "*" is for a record that does not say its turn. A list is in the order the submissions began.
+    add(sent, key) {
+      for (const form of FORMS.filter(f => sent[f] === undefined)) {
+        for (const turn of [sent.turn, "*"]) {
+          const name = slot(form, turn, key);
+          const list = lists.get(name) || lists.set(name, []).get(name);
+          let at = list.length;
+          while (at && list[at - 1].no > sent.no) at -= 1;
+          list.splice(at, 0, sent);
+        }
+      }
+    },
+    // The latest one that lacks this kind of record and can be of this turn.
+    find(form, turn, keys) {
+      let found;
+      for (const key of keys) {
+        for (const of of turn ? [turn, ""] : ["*"]) {
+          const list = lists.get(slot(form, of, key));
+          // One that got such a record meanwhile is dropped here.
+          while (list?.length && list.at(-1)[form] !== undefined) list.pop();
+          const last = list?.at(-1);
+          if (last && !(found?.no > last.no)) found = last;
+        }
+      }
+      return found;
+    },
+  };
 }
 
 // The conversation as it still counts, in order: each submission once, with whichever records it left, and every other
@@ -369,43 +429,47 @@ function startsTurn(u) {
 function conversation(lines) {
   const units = [];
   const triggers = new Map();
-  let open = [];
+  const open = pairing();
   let turn = "";
+  let count = 0;
   for (const l of lines) {
     const p = l.payload;
     const id = l.type === "turn_context" || p.type === "task_started" ? p.turn_id : undefined;
     if (p.turn_attribution) triggers.set(p.turn_id, String(p.turn_attribution.turn_trigger || ""));
-    if (l.type === "session_meta" || (id && id !== turn)) open = [];
+    if (l.type === "session_meta" || (id && id !== turn)) open.clear();
     turn = id || turn;
     if (l.type === "event_msg" && p.type === "thread_rolled_back") {
       const n = Math.max(0, Math.floor(Number(p.num_turns)) || 0);
       const starts = n ? units.flatMap((u, i) => (startsTurn(u) ? [i] : [])) : [];
       if (starts.length) units.length = starts[Math.max(0, starts.length - n)];
-      open = [];
+      open.clear();
       continue;
     }
     const r = recordOf(l);
     if (!r) {
-      if (l.type === "response_item" && !(p.type === "message" && p.role !== "assistant")) open = [];
+      if (l.type === "response_item" && !(p.type === "message" && p.role !== "assistant")) open.clear();
       units.push({ line: l });
       continue;
     }
     const of = r.turn || turn;
-    let sent = open.findLast(s => s[r.form] === undefined && (!s.turn || !of || s.turn === of) && r.keys.some(k => s.keys.has(k)));
+    let sent = open.find(r.form, of, r.keys);
     if (!sent) {
-      sent = { turn: of, keys: new Set() };
-      open.push(sent);
+      sent = { turn: of, no: count++, keys: new Set() };
       units.push({ sent });
     }
     sent[r.form] = r.value;
-    for (const k of r.keys) sent.keys.add(k);
+    for (const k of r.keys) {
+      if (sent.keys.has(k)) continue;
+      sent.keys.add(k);
+      open.add(sent, k);
+    }
   }
   return { units, triggers };
 }
 
-// What one submission says: the host's part, the person's, and whether it is known to be theirs. `isRecorded`: the
-// rollout has records of typing at all. A Codex that wrote none, and noted nothing either, leaves only the shape.
-function submitted({ item, typed, legacy, turn }, triggers, isRecorded) {
+// What one submission says: the host's part, the person's, and whether it is known to be theirs. Only a record that it
+// was typed says so: the shape of an item does not.
+function submitted({ item, typed, legacy, turn }, triggers) {
   const record = typed ?? legacy;
   const key = record === undefined ? undefined : squash(record);
   let host = item?.host || "";
@@ -415,12 +479,11 @@ function submitted({ item, typed, legacy, turn }, triggers, isRecorded) {
   }
   const mine = record ?? item.mine;
   if (item?.isHeartbeat) return { host: item.all.join("\n"), mine: "" };
-  const isTheirs = record !== undefined || (!isRecorded && !item.isNoted);
-  return { host, mine, isVerified: isTheirs && !NOT_THE_PERSONS_TURN.test(triggers.get(turn) || "") && !HEARTBEAT.test(mine) };
+  return { host, mine, isVerified: record !== undefined && !NOT_THE_PERSONS_TURN.test(triggers.get(turn) || "") && !HEARTBEAT.test(mine) };
 }
 
 // The transcript for the model and the person's messages for the card, in one pass so the two agree.
-function read({ units, triggers }, isRecorded) {
+function read({ units, triggers }) {
   const entries = [];
   const own = [];
   const add = (role, text, isKept = false) => { if (text) entries.push({ text: `${role}: ${text}`, isKept }); };
@@ -438,7 +501,7 @@ function read({ units, triggers }, isRecorded) {
   };
   for (const { sent, line } of units) {
     if (sent) {
-      const { host, mine, isVerified } = submitted(sent, triggers, isRecorded);
+      const { host, mine, isVerified } = submitted(sent, triggers);
       add("HOST", inert(clip(host, HOST_CHARS)));
       if (mine) person(mine, isVerified);
       continue;
@@ -650,7 +713,8 @@ function run(argv, { cwd, env = process.env, input = "", timeout }) {
   });
 }
 
-// Reading a repository's state starts none of the programs its configuration names, and takes no lock.
+// Reading a repository's state takes no lock, and starts neither the file system monitor nor the signature check that its
+// configuration can name. A clean filter still runs, as for any `git status`: no clone brings one, it is set up by hand.
 const GIT = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"];
 
 // The machine's state at the moment of compaction, so the card rests on more than the transcript. Best effort.
@@ -694,10 +758,11 @@ async function complete(s, prompt) {
 // The card is taken only in the shape that was asked for: a summary whose tag begins a line, then a card with a card's
 // headings. Anything else, a refusal too, leaves the first card as it is. The card is looked for after the summary's
 // close: a summary that mentions the tags must not open it early. A small model also forgets that close; the card's
-// first line then ends the summary. The same rule as hooks/register.ts.
+// first line then ends the summary. The same shape as in hooks/register.ts.
 const HEADINGS = ["Goal and repo", "Done", "Results", "In flight", "Plan", "Next steps", "Only the user", "Read first", "Traps"];
 const CARD_START = new RegExp(`^[ \\t]*(?:<handoff>[ \\t]*$|(?:<handoff>[ \\t]*)?## (?:${HEADINGS.join("|")})\\b)`, "m");
 const hasSection = (card, heading) => new RegExp(`^[ \\t]*## ${heading}\\b`, "m").test(card);
+const sectionsIn = card => HEADINGS.filter(h => hasSection(card, h));
 
 function handoffBlock(reply) {
   const open = reply.match(/^[ \t]*<summary>/m);
@@ -707,10 +772,14 @@ function handoffBlock(reply) {
   const start = rest.search(CARD_START);
   const isInside = start >= 0 && (close < 0 || start < close);
   const after = isInside ? rest.slice(start) : close < 0 ? "" : rest.slice(close + "</summary>".length);
-  // The closing tag may be lost to the output limit.
-  const tagged = (after.match(/<handoff>([\s\S]*?)(?:<\/handoff>|$)/)?.[1] || "").trim();
-  const card = tagged || (isInside ? after.replace(/<\/?(?:summary|handoff)>/g, "").trim() : "");
-  const sections = HEADINGS.filter(h => hasSection(card, h));
+  // The card can stand there twice, inside the summary and again in its own block. The second counts, unless the reply
+  // ended in the middle of it.
+  const tag = after.indexOf("<handoff>");
+  const second = tag < 0 ? "" : after.slice(tag + "<handoff>".length).split("</handoff>")[0].trim();
+  const first = isInside ? (tag < 0 ? after : after.slice(0, tag)).replace(/<\/?(?:summary|handoff)>/g, "").trim() : "";
+  const isWhole = after.includes("</handoff>");
+  const card = sectionsIn(first).length >= sectionsIn(second).length + (isWhole ? 1 : 0) ? first : second;
+  const sections = sectionsIn(card);
   return sections.includes("Goal and repo") && sections.length > 1 && card.length >= MIN_HANDOFF_CHARS ? card : "";
 }
 
@@ -787,7 +856,7 @@ function state(s, sessionId) {
   const agentsDir = join(dir, "agents");
   const cardFile = join(dir, "card.json");
   const agentFile = id => join(agentsDir, `${safeName(id)}.json`);
-  // There from the start of a compaction until it has named a card of its own: the named one is then an earlier one.
+  // There from the start of a compaction until it has named a card of its own: the named one may then be an earlier one.
   const missedFile = join(dir, "missed");
   const json = path => { try { return JSON.parse(readFileSync(path, "utf8")); } catch (_) { return null; } };
   return {
@@ -815,15 +884,26 @@ function state(s, sessionId) {
       if (!c || typeof c.path !== "string" || dirname(c.path) !== s.handoffDir || !CARD_NAME.test(basename(c.path))) return null;
       try { return lstatSync(c.path).isFile() ? c : null; } catch (_) { return null; }
     },
-    setCard(card) {
+    // Another process may name its card at any moment: `isDue` is asked about the pointer as it stands right before it
+    // is replaced.
+    setCard(card, isDue) {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      writeAtomic(cardFile, JSON.stringify(card));
+      return writeWhole(cardFile, JSON.stringify(card), tmp => {
+        if (!isDue(this.card())) return false;
+        renameSync(tmp, cardFile);
+        return true;
+      });
     },
-    isMissed: () => existsSync(missedFile),
-    setMissed(isMissed) {
-      if (!isMissed) return rmSync(missedFile, { force: true });
+    // "" when the named card is the last compaction's; "missed" when that one got none; "unmatched" when a compaction
+    // came that may have been this session's or not.
+    missed() {
+      if (!existsSync(missedFile)) return "";
+      return readFileSync(missedFile, "utf8") === "unmatched" ? "unmatched" : "missed";
+    },
+    setMissed(what) {
+      if (!what) return rmSync(missedFile, { force: true });
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      writeFileSync(missedFile, "", { mode: 0o600 });
+      writeFileSync(missedFile, what, { mode: 0o600 });
     },
   };
 }
@@ -837,19 +917,22 @@ async function preCompact(s, e, st) {
   try {
     found = rollout(e.transcript_path);
   } catch (err) {
-    st.setMissed(true);
+    st.setMissed("missed");
     throw err;
   }
   if (isOther(found.meta, e.session_id)) return {};
-  st.setMissed(true);
   // A rollout that says nothing of its session may be anyone's who works under this id: it does not take the place of a
-  // card that was made from the session's own.
+  // card that was made from the session's own, nor say that the session's compaction got none.
   const isUnknown = !found.meta.id;
-  const mayPoint = () => !isUnknown || (st.card() ?? { isUnknown }).isUnknown === true;
-  if (!mayPoint()) return { systemMessage: "segue: no handoff card (the session's rollout could not be read; the earlier card stays)" };
+  const mayReplace = card => !card || card.isUnknown === true || (!isUnknown && covers(found.reach, card.reach));
+  if (isUnknown && !mayReplace(st.card())) {
+    if (!st.missed()) st.setMissed("unmatched");
+    return { systemMessage: "segue: no handoff card (the session's rollout could not be read; the earlier card stays)" };
+  }
+  st.setMissed("missed");
   const spoken = conversation(found.lines);
   const lines = spoken.units.flatMap(u => (u.line ? [u.line] : []));
-  const { transcript, own } = read(spoken, found.lines.some(l => typedEvent(l) !== undefined));
+  const { transcript, own } = read(spoken);
   const agents = st.agents().map(a => ({ ...a, ...taskOf(lines, a.agent_id) }));
   const machine = await census(s.censusCommand, cwd);
   const log = logSection(own, found.missing);
@@ -866,18 +949,18 @@ async function preCompact(s, e, st) {
     `- written by ${handoff ? `codex exec (${s.model || "default model"}) from the transcript and a census of the machine`
       : "segue (the model wrote no card) from the transcript"}: a hypothesis, not the truth\n` +
     (e.transcript_path ? `- transcript: ${e.transcript_path}\n` : "") +
-    `- resume: read this card → read "User log" → check both against the repository's actual state → ` +
-    `carry on from ${handoff ? '"Next steps"' : "the open requests"}\n\n` +
+    `- resume: read this card → ${log ? 'read "User log" → check both' : "check it"} against the repository's actual state → ` +
+    `carry on ${hasSection(handoff, "Next steps") ? 'from "Next steps"' : log ? "from the open requests" : "with the work it describes"}\n\n` +
     [handoff, running, facts, log].filter(Boolean).join("\n\n") + "\n");
 
   mkdirSync(s.handoffDir, { recursive: true, mode: 0o700 });
   // Written before the model is asked: a timeout or a killed hook then still leaves a card.
   const path = createCard(s.handoffDir, `${day}-${time}-${short}`, card(""));
-  const pointed = { path, trigger: e.trigger, agents: agents.length, isUnknown };
-  if (mayPoint()) {
-    st.setCard(pointed);
-    st.setMissed(false);
-  }
+  const reach = isUnknown ? undefined : found.reach;
+  const pointed = { path, trigger: e.trigger, agents: agents.length, isUnknown, hasLog: Boolean(log), reach };
+  // A card that keeps the pointer from this one read at least as much: what it says is not of an earlier compaction.
+  if (st.setCard(pointed, mayReplace) || !isUnknown) st.setMissed("");
+  else st.setMissed("unmatched");
 
   let why = "no transcript";
   if (transcript) {
@@ -895,9 +978,8 @@ async function preCompact(s, e, st) {
       if (!why) {
         writeAtomic(path, card(redact(written)));
         // A compaction that began later may have named its own card by now.
-        if (st.card()?.path === path) {
-          st.setCard({ ...pointed, hasSteps: hasSection(written, "Next steps"), hasPlan: hasSection(written, "Plan") });
-        }
+        const upgraded = { ...pointed, hasSteps: hasSection(written, "Next steps"), hasPlan: hasSection(written, "Plan") };
+        st.setCard(upgraded, card => card?.path === path);
       }
     } catch (err) {
       why = "the model's part failed";
@@ -909,7 +991,9 @@ async function preCompact(s, e, st) {
 
 function pointer(card, censusCommand) {
   const check = censusCommand ? "(run `" + censusCommand + "`)" : "(git status, running processes)";
-  const from = card.hasSteps ? 'carry on from its "Next steps"' : 'carry on with what its "User log" leaves open';
+  // A pointer of an older version does not say whether its card has a log; its cards had one as a rule.
+  const rest = card.hasLog === false ? "it" : 'its "User log"';
+  const from = card.hasSteps ? 'carry on from its "Next steps"' : `carry on with what ${rest} leaves open`;
   return "Before this compaction a handoff card was written to " + card.path + ". " +
     (card.trigger === "manual"
       ? `When the work goes on, start from it: read that file, check it against the actual state ${check}, then ${from}. ` +
@@ -926,10 +1010,12 @@ function sessionStart(s, e, st) {
   const card = st.card();
   if (!card) return {};
   const older = "may be older than the conversation: where the two differ, the conversation and the machine are right.";
+  const missed = st.missed();
   const additionalContext = e.source !== "compact"
     ? `A handoff card of this session is at ${card.path}. It is from before the last compaction and ${older}`
-    : st.isMissed() ? `The last compaction got no handoff card. An earlier one of this session is at ${card.path}: it ${older}`
-      : pointer(card, s.censusCommand);
+    : missed === "missed" ? `The last compaction got no handoff card. An earlier one of this session is at ${card.path}: it ${older}`
+      : missed ? `A handoff card of this session is at ${card.path}. It may be from an earlier compaction: it ${older}`
+        : pointer(card, s.censusCommand);
   return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext } };
 }
 

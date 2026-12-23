@@ -49,7 +49,7 @@ function fixture(dir) {
   return [
     line("session_meta", { id: "sess-1", cwd: dir, source: "cli" }),
     message("developer", "# AGENTS.md\n" + "rule ".repeat(400)),
-    message("user", "Port segue to Codex"),
+    ...typed("Port segue to Codex"),
     message("assistant", "Reading the hook docs"),
     item({ type: "function_call", name: "exec_command", arguments: JSON.stringify({ cmd: "ls codex" }), call_id: "c1" }),
     item({ type: "function_call_output", call_id: "c1", output: "hooks.json\nsegue.mjs" }),
@@ -147,7 +147,7 @@ test("pre-compact includes a git census inside a repository", () => {
   w.call("pre-compact", { trigger: "manual" });
   assert.match(w.prompt(), /<census>\n\$ git status --porcelain=v1 --branch/);
   assert.match(w.cards()[0], /## Census at compaction\n```text\n\$ git status/);
-  // Nothing that the repository's configuration names is run for it.
+  // The file system monitor that the repository's configuration names is not run for it.
   const ran = join(w.dir, "ran.txt");
   const script = join(w.dir, "monitor.sh");
   writeFileSync(script, `#!/bin/sh\ntouch "${ran}"\n`, { mode: 0o755 });
@@ -306,9 +306,9 @@ test("what Codex injects in the user's role is not the user's words", () => {
   const { w, card } = compact({
     lines: [
       message("user", INJECTED[0], INJECTED[2]),
-      message("user", "Add a health endpoint to the service and test it"),
+      ...typed("Add a health endpoint to the service and test it"),
       message("assistant", "Which database?"),
-      message("user", REPLY_TEXT),
+      ...typed(REPLY_TEXT),
       message("user", INJECTED[1]),
     ],
   });
@@ -467,9 +467,9 @@ test("nothing but the user's own messages speaks as the user in the prompt", () 
 test("every message of the user is kept, and only long ones are cut in the middle", () => {
   const { card } = compact({
     lines: [
-      message("user", "Never touch the production database"),
-      message("user", "START " + "lorem ".repeat(60_000) + "END"),
-      message("user", "Also 🙂 keep the changelog"),
+      ...typed("Never touch the production database"),
+      ...typed("START " + "lorem ".repeat(60_000) + "END"),
+      ...typed("Also 🙂 keep the changelog"),
     ],
   });
   const log = userLog(card);
@@ -506,19 +506,41 @@ test("passwords in quotes, in variables and in the card's own head are masked", 
   assert.ok(card.includes("cd $PWD"));
 });
 
+// Eight times the input: about eight times as long at most, where the square of its length would be sixty-four. Of each
+// size the best of several runs counts, and there is a second round: a load that comes and goes must not decide.
+function assertLinear(taken, size) {
+  let small = Infinity;
+  let large = Infinity;
+  for (let round = 1; round <= 2; round++) {
+    for (let n = 0; n < 3; n++) {
+      small = Math.min(small, taken(size));
+      large = Math.min(large, taken(8 * size));
+    }
+    if (large < 24 * Math.max(small, 200)) return;
+  }
+  assert.fail(`${small} ms, then ${large} ms`);
+}
+
+// The time of one compaction of a rollout.
+function timed(lines) {
+  const w = world({ lines });
+  const start = Date.now();
+  w.call("pre-compact", { trigger: "auto" });
+  const taken = Date.now() - start;
+  assert.equal(w.cards().length, 1);
+  return taken;
+}
+
 test("masking and reading take time in proportion to the text", () => {
-  const taken = size => {
+  assertLinear(size => {
     const texts = ["a-", "a.", "eyJ-", 'token="', "<system-reminder>\n"].map(piece => piece.repeat(size));
-    const w = world({ lines: [message("user", "Look at this."), ...texts.map(text => message("user", text)), message("assistant", texts.join("\n"))] });
-    const start = Date.now();
-    w.call("pre-compact", { trigger: "auto" });
-    assert.equal(w.cards().length, 1);
-    return Date.now() - start;
-  };
-  // Eight times the text: about eight times as long at most, where the square of the length would be sixty-four.
-  const small = Math.max(taken(5_000), 200);
-  const large = taken(40_000);
-  assert.ok(large < 24 * small, `${small} ms, then ${large} ms`);
+    return timed([message("user", "Look at this."), ...texts.map(text => message("user", text)), message("assistant", texts.join("\n"))]);
+  }, 5_000);
+});
+
+test("submissions that left one record each are paired in time in proportion to their number", () => {
+  // Nothing closes the pairing between them: no answer, no turn.
+  assertLinear(count => timed(Array.from({ length: count }, (_, n) => legacyEvent(`job ${n}`))), 10_000);
 });
 
 test("the secret patterns are the ones the Claude Code side uses", () => {
@@ -572,14 +594,25 @@ test("compactions at the same moment each get a card of their own", async () => 
   assert.equal(w.names().length, sessions.length);
 });
 
+// Runs the hook until the model that it is to stop had the time to say which process it left behind.
+async function leftBehind(w) {
+  let out;
+  for (const seconds of [2, 8, 30]) {
+    ({ out } = w.call("pre-compact", { trigger: "auto" }, { SEGUE_TIMEOUT_SECONDS: String(seconds) }));
+    if (existsSync(join(w.dir, "child.txt")) && Number(w.file("child.txt"))) break;
+  }
+  const pid = Number(w.file("child.txt"));
+  assert.ok(pid, "the model never said which process it left behind");
+  await until("the descendant to end", () => isGone(pid));
+  return out;
+}
+
 test("a model that does not stop when asked is made to, with what it started", async () => {
   const w = world();
   // Longer than the test's own limit for a call: a hook that waited for it would be killed.
-  writeFileSync(w.env.SEGUE_CODEX_BIN, `#!/bin/sh\ntrap '' TERM\ncat > /dev/null\nsleep 300 &\necho $! > "${w.dir}/child.txt"\nsleep 300\n`);
-  const { out } = w.call("pre-compact", { trigger: "auto" }, { SEGUE_TIMEOUT_SECONDS: "1" });
+  writeFileSync(w.env.SEGUE_CODEX_BIN, `#!/bin/sh\ntrap '' TERM\nsleep 300 &\necho $! > "${w.dir}/child.txt"\ncat > /dev/null\nsleep 300\n`);
+  const out = await leftBehind(w);
   assert.match(out.systemMessage, /\(without the model's part: codex exec failed\)/);
-  const pid = Number(w.file("child.txt"));
-  await until("the descendant to end", () => isGone(pid));
 });
 
 for (const [name, options, env] of [
@@ -720,6 +753,11 @@ test("a later answer of the same words is its own message, whichever kind of rec
   const twice = compact({ lines: [...typed("Release version two"), message("assistant", "Run the tests first?"), ...typed("yes"), ...typed("yes")] });
   assert.equal(twice.w.prompt().match(/^USER: yes$/gm).length, 2);
   assert.equal(userLog(twice.card).match(/^yes$/gm).length, 2);
+  // A pair, and right after it one more record of the same words whose item is missing.
+  for (const again of [userEvent, legacyEvent]) {
+    const next = compact({ lines: [...typed("Release version two"), message("assistant", "Run the tests first?"), message("user", "yes"), again("yes"), again("yes")] });
+    assert.equal(userLog(next.card).match(/^yes$/gm).length, 2, userLog(next.card));
+  }
   // The two answers stand on either side of the point a session was taken back to.
   const { card } = continued(
     [{ id: THREAD, kept: [...typed("Release version two"), message("assistant", "Run the tests first?"), message("user", "yes"), legacyEvent("yes")] }],
@@ -843,12 +881,19 @@ test("a compaction without a readable rollout leaves the session's card as it wa
     assert.match(out.systemMessage, /^segue: no handoff card \(/);
     assert.equal(readFileSync(join(w.session, "card.json"), "utf8"), before);
     assert.equal(w.names().length, 1);
+    // It may have been anyone's: that the session's last compaction got no card is not known, nor that the card is its.
     const said = context(w.call("session-start", { source: "compact" }).out);
-    assert.match(said, /^The last compaction got no handoff card\./);
-    assert.ok(said.includes(pointed(w)) && /may be older than the conversation/.test(said), said);
+    assert.match(said, /^A handoff card of this session is at /);
+    assert.ok(said.includes(pointed(w)) && /may be from an earlier compaction/.test(said) && /may be older than the conversation/.test(said), said);
   }
   w.call("pre-compact", { trigger: "auto" });
   assert.match(context(w.call("session-start", { source: "compact" }).out), /^Before this compaction a handoff card was written to /);
+  // What is known of the session's own last compaction stays.
+  const folder = join(w.dir, "not-a-rollout");
+  mkdirSync(folder);
+  w.call("pre-compact", { trigger: "auto", transcript_path: folder });
+  w.call("pre-compact", { trigger: "auto", transcript_path: null });
+  assert.match(context(w.call("session-start", { source: "compact" }).out), /^The last compaction got no handoff card\./);
 });
 
 test("nor does it take the place of a card that an earlier version of segue named", () => {
@@ -881,14 +926,12 @@ test("a descendant that outlives the model's process is made to stop too", async
   for (const redirect of ["", ">/dev/null 2>&1"]) {
     const w = world();
     writeFileSync(w.env.SEGUE_CODEX_BIN, `#!/bin/sh
-cat > /dev/null
-sh -c 'trap "" TERM; echo $$ > "${w.dir}/child.txt"; exec sleep 300' ${redirect} &
 trap 'exit 0' TERM
+sh -c 'trap "" TERM; echo $$ > "${w.dir}/child.txt"; exec sleep 300' ${redirect} &
+cat > /dev/null
 wait
 `);
-    w.call("pre-compact", { trigger: "auto" }, { SEGUE_TIMEOUT_SECONDS: "2" });
-    const pid = Number(w.file("child.txt"));
-    await until("the descendant to end", () => isGone(pid));
+    await leftBehind(w);
   }
 });
 
@@ -899,6 +942,9 @@ test("a folder that takes no hard links still gets cards, none written over anot
 import { syncBuiltinESMExports } from "node:module";
 fs.linkSync = () => { throw Object.assign(new Error("no links here"), { code: process.env.LINK_ERROR }); };
 syncBuiltinESMExports();
+// One moment for every card, so that all of them ask for the same name, however long each compaction takes.
+const Clock = Date;
+globalThis.Date = class extends Clock { constructor(...args) { super(...(args.length ? args : [1_800_000_000_000])); } };
 `);
   for (const code of ["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK", "EXDEV"]) {
     const { out, stderr } = w.call("pre-compact", { trigger: "auto" }, { NODE_OPTIONS: `--import=${pathToFileURL(preload)}`, LINK_ERROR: code });
@@ -929,4 +975,143 @@ test("a reply that is not shaped as a card does not become one", () => {
   w.call("pre-compact", { trigger: "auto" });
   const said = context(w.call("session-start", { source: "compact" }).out);
   assert.ok(!said.includes("Next steps") && !said.includes('"Plan"'), said);
+});
+
+test("of a card written twice, inside the summary and again behind it, the whole one is saved", () => {
+  const first = `<summary>${SUMMARY}\n\n${CARD}\n## Traps\nthe first copy\n</summary>\n\n<handoff>\n`;
+  for (const [second, kept, left] of [
+    [`${CARD}\n## Traps\nthe second copy\n</handoff>`, "the second copy", "the first copy"],
+    [CARD, "the first copy", "the second copy"],
+  ]) {
+    const w = world();
+    shim(w.dir, { reply: first + second });
+    w.call("pre-compact", { trigger: "auto" });
+    const [card] = w.cards();
+    assert.ok(card.includes(`## Traps\n${kept}`) && !card.includes(left), card);
+    assert.ok(!/<\/?(?:summary|handoff)>/.test(card), card);
+  }
+});
+
+// ---- what a rollback counts ----
+
+const agentNote = JSON.stringify({ author: "/root/a", recipient: "/root", other_recipients: [], content: "Run the tests again", trigger_turn: true });
+
+test("a rollback counts the instruction turns that Codex counts, and nothing else", () => {
+  const said = text => line("event_msg", { type: "agent_message", message: text });
+  const legacy = compact({
+    lines: [
+      started("a"), ...typed("keep"), message("assistant", "ok"), said("ok"),
+      started("b"), ...typed("retracted"), message("assistant", "done"), said("done"),
+      rollback(1), started("c"), ...typed("new"),
+    ],
+  });
+  assert.ok(!userLog(legacy.card).includes("retracted"), userLog(legacy.card));
+  assert.match(userLog(legacy.card), /\nkeep\n[\s\S]*\nnew\n/);
+  // What another agent sends to be acted on is a turn: as its own item, inside an assistant message, and in the older line.
+  for (const sent of [
+    item({ type: "agent_message", author: "/root/a", recipient: "/root", content: [{ type: "input_text", text: "Run the tests again" }] }),
+    message("assistant", agentNote),
+    line("inter_agent_communication", JSON.parse(agentNote)),
+  ]) {
+    const { card } = compact({ lines: [...typed("keep"), ...typed("second"), message("assistant", "ok"), sent, message("assistant", "Running"), rollback(1)] });
+    assert.match(userLog(card), /\nkeep\n[\s\S]*\nsecond\n/, sent);
+  }
+  // Any other words of the agent are not one, JSON or not.
+  const plain = compact({ lines: [...typed("keep"), ...typed("second"), message("assistant", '{"author":"me","content":"a book"}'), rollback(1)] });
+  assert.ok(!userLog(plain.card).includes("second"), userLog(plain.card));
+});
+
+// ---- who wrote it ----
+
+test("an item that nothing says who wrote is not the user's for certain, also when it is the only one", () => {
+  const w = world();
+  writeFileSync(w.transcript, [line("session_meta", { id: "sess-1", source: "cli" }), message("user", "not known")].join("\n") + '\n{"type":"event_msg","payload":');
+  w.call("pre-compact", { trigger: "auto" });
+  assert.ok(userLog(w.cards()[0]).includes(`[1] (${NO_SENDER})\n\`\`\`text\nnot known\n`), userLog(w.cards()[0]));
+  assert.match(w.prompt(), /^USER\?: not known$/m);
+});
+
+// ---- which compaction read more ----
+
+const at = (second, l) => l.replace("07:00:00.000Z", `07:00:${String(second).padStart(2, "0")}.000Z`);
+const META = line("session_meta", { id: "sess-1", source: "cli" });
+const cardState = w => join(w.session, "card.json");
+
+test("a compaction that read less of the rollout does not take the pointer, not even first", () => {
+  const w = world({ lines: [META, ...typed("old task"), message("assistant", "ok"), ...typed("new limit: stay offline")] });
+  w.call("pre-compact", { trigger: "auto" });
+  const newer = pointed(w);
+  // As a compaction that began earlier and was held up: it has read the rollout as it stood before.
+  w.write([META, ...typed("old task")]);
+  w.call("pre-compact", { trigger: "auto" });
+  assert.equal(pointed(w), newer);
+  assert.equal(w.names().length, 2, "its card is written all the same");
+  const said = context(w.call("session-start", { source: "compact" }).out);
+  assert.ok(said.startsWith(`Before this compaction a handoff card was written to ${newer}. `), said);
+});
+
+test("the pointer is looked at again right before it is replaced", () => {
+  const w = world({ lines: [META, ...typed("old task")] });
+  w.call("pre-compact", { trigger: "auto" });
+  const theirs = join(w.env.SEGUE_HANDOFF_DIR, "2026-10-05-070000-theirs.md");
+  writeFileSync(theirs, "the card of a compaction that read more");
+  const real = JSON.parse(readFileSync(cardState(w), "utf8"));
+  const other = JSON.stringify({ ...real, path: theirs, reach: { ...real.reach, bytes: 1e9 } });
+  // Another process names its card between the writing of this one's pointer and the renaming of it.
+  const preload = join(w.dir, "race.mjs");
+  writeFileSync(preload, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const write = fs.writeFileSync;
+fs.writeFileSync = (path, ...rest) => {
+  write(path, ...rest);
+  if (String(path).includes(".card.json.")) write(${JSON.stringify(cardState(w))}, ${JSON.stringify(other)});
+};
+syncBuiltinESMExports();
+`);
+  w.call("pre-compact", { trigger: "auto" }, { NODE_OPTIONS: `--import=${pathToFileURL(preload)}` });
+  assert.equal(pointed(w), theirs);
+  assert.deepEqual(readdirSync(w.session).filter(f => f.endsWith(".tmp")), []);
+});
+
+test("between two rollouts of a session the time of their last lines decides", () => {
+  const w = world({ lines: [META, at(1, legacyEvent("a long first task, ".repeat(50)))] });
+  w.call("pre-compact", { trigger: "auto" });
+  const first = pointed(w);
+  // Taken back to an earlier turn: a rollout of its own, shorter and newer.
+  const branch = join(w.dir, "branch.jsonl");
+  writeFileSync(branch, [META, at(2, legacyEvent("again"))].join("\n") + "\n");
+  w.call("pre-compact", { trigger: "auto", transcript_path: branch });
+  const second = pointed(w);
+  assert.notEqual(second, first);
+  // A compaction of the rollout left behind ends late: longer, and older.
+  w.call("pre-compact", { trigger: "auto" });
+  assert.equal(pointed(w), second);
+});
+
+test("a pointer that says nothing of how far its card read gives way to a later compaction", () => {
+  const w = world({ lines: [META, ...typed("old task"), ...typed("and more of it")] });
+  w.call("pre-compact", { trigger: "auto" });
+  const { reach, ...earlier } = JSON.parse(readFileSync(cardState(w), "utf8"));
+  assert.ok(reach);
+  writeFileSync(cardState(w), JSON.stringify(earlier));
+  w.write([META, ...typed("old task")]);
+  w.call("pre-compact", { trigger: "auto" });
+  assert.notEqual(pointed(w), earlier.path);
+});
+
+// ---- the pointer names what there is ----
+
+test("the pointer and the card name no section and no list that the card lacks", () => {
+  const reply = `<summary>s</summary><handoff>## Goal and repo\nsegue\n## Traps\n${"- none seen so far\n".repeat(20)}</handoff>`;
+  for (const [options, env] of [[{ reply }, {}], [{ exit: 3 }, { SEGUE_CENSUS_COMMAND: "echo busy" }]]) {
+    const w = world({ lines: [META, message("assistant", "A report of the tool")] });
+    shim(w.dir, options);
+    w.call("pre-compact", { trigger: "auto" }, env);
+    const [card] = w.cards();
+    assert.ok(!card.includes("## User log"));
+    assert.ok(!/"User log"|"Next steps"|"Plan"|open requests/.test(card), card);
+    const said = context(w.call("session-start", { source: "compact" }, env).out);
+    assert.ok(!/User log|Next steps|"Plan"|Subagents/.test(said), said);
+    assert.match(said, /read that file first/);
+  }
 });
