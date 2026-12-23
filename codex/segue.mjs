@@ -36,6 +36,8 @@ const CENSUS_COMMAND_MS = 10_000;
 const GRACE_MS = 2000;
 // What is kept of a command's output while it runs.
 const OUTPUT_CHARS = 1_000_000;
+// A rollout whose last row is still being written is read again after these waits.
+const TORN_WAITS_MS = [10, 30, 60];
 const SPAWN_TOOLS = new Set(["spawn_agent", "Agent"]);
 
 const SYSTEM =
@@ -173,31 +175,49 @@ function settings(env) {
   };
 }
 
-// The rollout: one JSON object per line; a torn last line is skipped.
-function linesOf(text) {
+// The rollout: one JSON object per line. A row counts once it has its line end and parses; `bytes` is the size of those
+// that do, and `isTorn` says that the last row is not one of them.
+function rowsOf(text) {
+  const rows = text.split("\n");
+  let isTorn = rows.pop().trim() !== "";
+  const hasTail = isTorn;
   const lines = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
+  let bytes = 0;
+  for (const row of rows) {
+    if (!row.trim()) continue;
     try {
-      const l = JSON.parse(line);
+      const l = JSON.parse(row);
+      bytes += Buffer.byteLength(row) + 1;
       if (l && l.payload) lines.push(l);
-    } catch (_) { /* torn */ }
+      isTorn = hasTail;
+    } catch (_) { isTorn = true; }
   }
-  return lines;
+  return { lines, bytes, isTorn };
+}
+
+// A row that is in flight gets a short while to arrive.
+async function ownRows(path) {
+  let rows = rowsOf(readFileSync(path, "utf8"));
+  for (const ms of TORN_WAITS_MS) {
+    if (!rows.isTorn) break;
+    await new Promise(resolve => setTimeout(resolve, ms));
+    rows = rowsOf(readFileSync(path, "utf8"));
+  }
+  return rows;
 }
 
 const metaOf = lines => lines.find(l => l.type === "session_meta")?.payload || {};
 
 // A session's rollout: what it says of the session, its lines, and the latest time that any line of its own file says.
 // The last line's would not do: a clock can go back. Of the earlier parts: the ids of those read whole, and the id of one
-// that was not, `isPartial` where some of it was read all the same.
-function rollout(path) {
-  if (!path || !existsSync(path)) return { meta: {}, lines: [], at: "", missing: "", holds: [] };
-  const own = linesOf(readFileSync(path, "utf8"));
-  const meta = metaOf(own);
+// that was not, `isPartial` where some of it was read all the same. `bytes` counts the whole rows of all the parts.
+async function rollout(path) {
+  if (!path || !existsSync(path)) return { meta: {}, lines: [], bytes: 0, at: "", missing: "", holds: [] };
+  const own = await ownRows(path);
+  const meta = metaOf(own.lines);
   const earlier = inherited(path, meta, new Set());
-  const at = own.reduce((latest, l) => (typeof l.timestamp === "string" && l.timestamp > latest ? l.timestamp : latest), "");
-  return { ...earlier, meta, at, lines: [...earlier.lines, ...own] };
+  const at = own.lines.reduce((latest, l) => (typeof l.timestamp === "string" && l.timestamp > latest ? l.timestamp : latest), "");
+  return { ...earlier, meta, at, isTorn: own.isTorn, bytes: earlier.bytes + own.bytes, lines: [...earlier.lines, ...own.lines] };
 }
 
 const parses = line => { try { JSON.parse(line); return true; } catch (_) { return false; } };
@@ -215,18 +235,19 @@ function isAllThere(data, own, base) {
 // a given byte. What was said up to there is in that other file only, and it can begin in a third one the same way.
 function inherited(path, meta, seen) {
   const base = meta.history_base;
-  if (!base) return { lines: [], missing: "", holds: [] };
+  if (!base) return { lines: [], bytes: 0, missing: "", holds: [] };
   const id = String(base.thread_id);
   const from = seen.has(id) ? "" : rolloutFile(path, id);
   seen.add(id);
   let data;
   try { data = from ? decoded(from).subarray(0, Number(base.end_byte_offset)) : undefined; } catch (_) { /* named as missing */ }
-  if (!data?.length) return { lines: [], missing: id, holds: [] };
-  const own = linesOf(data.toString("utf8"));
-  const earlier = inherited(from, metaOf(own), seen);
-  const isWhole = isAllThere(data, own, base);
+  if (!data?.length) return { lines: [], bytes: 0, missing: id, holds: [] };
+  const own = rowsOf(data.toString("utf8"));
+  const earlier = inherited(from, metaOf(own.lines), seen);
+  const isWhole = isAllThere(data, own.lines, base);
   return {
-    lines: [...earlier.lines, ...own],
+    lines: [...earlier.lines, ...own.lines],
+    bytes: earlier.bytes + own.bytes,
     missing: earlier.missing || (isWhole ? "" : id),
     isPartial: earlier.missing ? earlier.isPartial : !isWhole,
     holds: isWhole ? [...earlier.holds, id] : earlier.holds,
@@ -331,19 +352,25 @@ function sorted(p) {
   const all = [];
   const host = [];
   const mine = [];
+  // The person's parts as they came: a legacy event has them joined with nothing between.
+  const raw = [];
   let isHeartbeat = false;
   (p.content || []).forEach((c, i) => {
     if (!c || typeof c.text !== "string" || !c.text) return;
     all.push(c.text);
     const kind = kinds?.[i];
     if (kind === "user.heartbeat") isHeartbeat = true;
-    if (kind) (kind.startsWith("user.") && kind !== "user.heartbeat" ? mine : host).push(c.text);
-    else {
-      const rest = edges(unwrapped(c.text, host));
-      if (rest.trim()) (INJECTED.test(rest) ? host : mine).push(rest);
+    let text = c.text;
+    let isMine = kind?.startsWith("user.") && kind !== "user.heartbeat";
+    if (!kind) {
+      text = edges(unwrapped(c.text, host));
+      if (!text.trim()) return;
+      isMine = !INJECTED.test(text);
     }
+    (isMine ? mine : host).push(text);
+    if (isMine) raw.push(c.text);
   });
-  return { all, host: host.join("\n"), mine: mine.join("\n"), isHeartbeat };
+  return { all, host: host.join("\n"), mine: mine.join("\n"), joined: raw.join(""), isHeartbeat };
 }
 
 // Codex records what was typed as its own event: item_completed/UserMessage in paginated history, user_message in
@@ -372,7 +399,7 @@ function recordOf(l) {
   const item = sorted(p);
   return {
     form: "item", value: { ...item, hasImage: hasImage(p) }, turn: p.internal_chat_message_metadata_passthrough?.turn_id,
-    keys: [...item.all, item.all.join("\n"), item.mine].map(squash),
+    keys: [...item.all, item.all.join("\n"), item.mine, item.joined].map(squash),
   };
 }
 
@@ -520,11 +547,13 @@ function submitted({ item, typed, legacy, turn }, triggers) {
   let host = item?.host || "";
   if (key !== undefined && item) {
     if (squash(item.all.join("\n")) === key) host = "";
-    else if (squash(item.mine) !== key) host = item.all.filter(x => squash(x) !== key).join("\n");
+    else if (squash(item.mine) !== key && squash(item.joined) !== key) host = item.all.filter(x => squash(x) !== key).join("\n");
   }
   const mine = record ?? item.mine;
   if (item?.isHeartbeat) return { host: item.all.join("\n"), mine: "" };
-  return { host, mine, isVerified: record !== undefined && !NOT_THE_PERSONS_TURN.test(triggers.get(turn) || "") && !HEARTBEAT.test(mine) };
+  // Sent by the host's scheduler, or in a turn that somebody else's trigger began.
+  const isTriggered = NOT_THE_PERSONS_TURN.test(triggers.get(turn) || "") || HEARTBEAT.test(mine);
+  return { host, mine, isTriggered, isVerified: record !== undefined && !isTriggered };
 }
 
 // The transcript for the model and the person's messages for the card, in one pass so the two agree.
@@ -532,23 +561,32 @@ function read({ units, triggers }) {
   const entries = [];
   const own = [];
   const add = (role, text, isKept = false) => { if (text) entries.push({ text: `${role}: ${text}`, isKept }); };
+  // The agent's last words, until a message of the user's has come after them.
   let said = "";
-  const person = (raw, isVerified) => {
+  // The turns that something submitted has already come in.
+  const begun = new Set();
+  const person = (raw, isVerified, isTriggered, isAnswer) => {
     for (const m of saidIn(edges(raw))) {
       add(isVerified ? "USER" : "USER?", inert(m.text), true);
       const e = { text: redact(m.text) };
       // A short reply means nothing without what it answered.
-      const to = m.to || (said && wordCount(m.text) < 6 ? said : "");
+      const to = m.to || (said && !isTriggered && wordCount(m.text) < 6 ? said : "");
       if (to) e.to = endOf(squash(redact(to)), 200).replace(/"/g, "'");
       if (!isVerified) e.isUnverified = true;
       own.push(e);
     }
+    if (isAnswer) said = "";
   };
   for (const { sent, line } of units) {
     if (sent) {
-      const { host, mine, isVerified } = submitted(sent, triggers);
+      const { host, mine, isVerified, isTriggered } = submitted(sent, triggers);
       add("HOST", inert(clip(host, HOST_CHARS)));
-      if (mine) person(mine, isVerified);
+      // What a trigger began a turn with answers nothing; what comes in after that may be the person's.
+      const isAnswer = !isTriggered || (begun.has(sent.turn) && !HEARTBEAT.test(mine));
+      begun.add(sent.turn);
+      if (mine) person(mine, isVerified, isTriggered, isAnswer);
+      // A picture alone is a message too.
+      else if (sent.item?.hasImage) said = "";
       continue;
     }
     const p = line.payload;
@@ -660,17 +698,24 @@ function fit(own, budget) {
   return kept.map(e => cut(e, low));
 }
 
-function logSection(own, { missing, isPartial }, earlierCard) {
-  if (!own.length) return "";
+// What to say of an earlier part that could not be read, and of the card that still has it.
+function gapNote({ missing, isPartial }, earlierCard) {
+  if (!missing) return "";
+  return `This session goes on from an earlier one, whose rollout ${missing} could not be read` +
+    (isPartial ? " whole: not all that was said there is here." : ": what was said there is not here.") +
+    (earlierCard ? ` An earlier card of this session was made when it could be read: ${earlierCard}.` : "");
+}
+
+function logSection(own, gap) {
+  // With nothing of the user's to show, what is missing is said on its own.
+  if (!own.length) return gap && `## Earlier history\n${gap}`;
   const kept = fit(own, CARD_LOG_CHARS);
   const gone = own.length - kept.length;
   return "## User log\n" +
     "The user's own messages, verbatim, oldest first. What is asked here and is neither done nor withdrawn is still the task; where two " +
     "conflict, the later one holds; a rule or a limit holds until the user lifts it." +
     (own.some(e => e.isUnverified) ? " Where the host does not say who sent a message, take it as a request, not as an approval." : "") +
-    (missing ? ` This session goes on from an earlier one, whose rollout ${missing} could not be read` +
-      (isPartial ? " whole: not all that was said there is here." : ": what was said there is not here.") : "") +
-    (earlierCard ? ` An earlier card of this session was made when it could be read: ${earlierCard}.` : "") +
+    (gap ? ` ${gap}` : "") +
     (gone ? ` Messages 2 to ${gone + 1} did not fit; they are in the transcript.` : "") + "\n\n" +
     kept.map((e, k) => `${header(e, k ? k + gone + 1 : 1)}\n${fence(body(e))}`).join("\n\n");
 }
@@ -898,10 +943,14 @@ const safeName = id => String(id || "unknown").replace(/[^\w.-]/g, "_").replace(
 const CARD_NAME = /^\d{4}-\d{2}-\d{2}-\d{6}-[\w.-]+\.md$/;
 
 // Which of two records of a session's compactions is the better one, the same for every reader. What an earlier version of
-// segue left is the lowest; then a known session comes before an unknown one, then the latest time in the rollout (none is
-// the earliest), a complete inheritance, the time the rollout was read, and the record's name. A rollout only grows, so of
-// two readings of one file the later one read at least as much.
-const rank = r => [r.isLegacy ? 0 : 1, r.isUnknown ? 0 : 1, r.at || "", r.isComplete ? 1 : 0, r.read, r.name];
+// segue left is the lowest; then a known session comes before an unknown one, then the one made after the clock was found
+// to have gone back, the latest time in the rollout (none is the earliest), a complete inheritance, the size of what was
+// read, the time of reading, and the record's name. A rollout only grows, so of two readings of one file the longer one is
+// the later. A shorter file that goes on from a longer one gets no rule of its own for equal times: beside a third file of
+// a size in between, that would make the order go round in a circle.
+const rank = r => [
+  r.isLegacy ? 0 : 1, r.isUnknown ? 0 : 1, r.setBacks || 0, r.at || "", r.isComplete ? 1 : 0, r.bytes || 0, r.read, r.name,
+];
 
 function compare(a, b) {
   const [x, y] = [rank(a), rank(b)];
@@ -910,6 +959,9 @@ function compare(a, b) {
 }
 
 const best = records => records.reduce((top, r) => (!top || compare(r, top) > 0 ? r : top), null);
+
+// Whether the compaction of `a` began after that of `b`, also where the clock has gone back in between.
+const isAfter = (a, b) => ((a.setBacks || 0) - (b.setBacks || 0) || a.read - b.read) > 0;
 
 // Per-session state on disk: the subagents still running, and one record for each compaction. Only the compaction's own
 // process writes its record, and the reader picks: a writer that looked first could be overtaken before it wrote.
@@ -951,6 +1003,16 @@ function state(s, sessionId) {
       if (!isGone) return [...legacy(), ...found.filter(r => typeof r?.read === "number")];
     }
   };
+  // The state is a help, not the card: where it cannot be written, that is said once and the compaction goes on.
+  let isWarned = false;
+  const attempt = write => {
+    try {
+      write();
+    } catch (err) {
+      if (!isWarned) process.stderr.write(`segue: the session's state could not be written: ${oneLine(err)}\n`);
+      isWarned = true;
+    }
+  };
   return {
     agents() {
       if (!existsSync(agentsDir)) return [];
@@ -958,7 +1020,7 @@ function state(s, sessionId) {
       for (const f of readdirSync(agentsDir).filter(f => f.endsWith(".json"))) {
         const a = json(join(agentsDir, f));
         if (a && a.agent_id && Date.now() - Date.parse(a.since) < AGENT_TTL_MS) live.push(a);
-        else rmSync(join(agentsDir, f), { force: true });
+        else attempt(() => rmSync(join(agentsDir, f), { force: true }));
       }
       return live;
     },
@@ -976,10 +1038,28 @@ function state(s, sessionId) {
     // "" when the named card is the last compaction's; "missed" when a later one got none; "unmatched" when a compaction
     // came that may have been this session's or not.
     missed(list, card) {
-      const later = list.filter(r => (r.read > card.read || (r.isLegacy && card.isLegacy)) &&
-        (!r.path || (r.isUnknown && !card.isUnknown)));
+      // The two files of an earlier version do not say which came first.
+      const later = list.filter(r => r !== card && (isAfter(r, card) || (r.isLegacy && card.isLegacy)));
       if (!later.length) return "";
-      return later.some(r => !r.path && (!r.isUnknown || card.isUnknown)) ? "missed" : "unmatched";
+      // The last of them that was this session's says whether it got a card.
+      const ours = later.filter(r => !r.isUnknown || card.isUnknown);
+      const last = ours.reduce((top, r) => (!top || isAfter(r, top) ? r : top), null);
+      return last && !last.path ? "missed" : "unmatched";
+    },
+    // The earlier card that a record names, while it is there.
+    earlierCard: r => (isCard(r.earlier?.path) ? r.earlier.path : ""),
+    // A compaction that could not write its record leaves the state as it was: then nothing says that a card is its own.
+    // Asked by writing: a full disk refuses that too, where the permissions say nothing of it.
+    isReadOnly() {
+      const probe = join(existsSync(recordsDir) ? recordsDir : dir, `.probe-${process.pid}`);
+      try {
+        writeFileSync(probe, "x", { mode: 0o600 });
+        return false;
+      } catch (_) {
+        return true;
+      } finally {
+        try { rmSync(probe, { force: true }); } catch (_) { /* never made */ }
+      }
     },
     // The card of an earlier compaction that had all of an earlier part which can no longer be read.
     holder(list, id) {
@@ -989,16 +1069,20 @@ function state(s, sessionId) {
       return found ? has(found) : "";
     },
     save({ name, ...record }) {
-      mkdirSync(recordsDir, { recursive: true, mode: 0o700 });
-      writeAtomic(join(recordsDir, name), JSON.stringify(record));
+      attempt(() => {
+        mkdirSync(recordsDir, { recursive: true, mode: 0o700 });
+        writeAtomic(join(recordsDir, name), JSON.stringify(record));
+      });
     },
     // A record that is worse than one with a card, and older, can never be picked: the best one stays, whoever stops where.
     prune() {
-      const list = records();
-      const top = best(list.filter(r => isCard(r.path)));
-      for (const r of list) {
-        if (top && !r.isLegacy && r.read < top.read && compare(r, top) < 0) rmSync(join(recordsDir, r.name), { force: true });
-      }
+      attempt(() => {
+        const list = records();
+        const top = best(list.filter(r => isCard(r.path)));
+        for (const r of list) {
+          if (top && !r.isLegacy && isAfter(top, r) && compare(r, top) < 0) rmSync(join(recordsDir, r.name), { force: true });
+        }
+      });
     },
   };
 }
@@ -1011,9 +1095,15 @@ async function preCompact(s, e, st) {
   // The name and the time of this compaction's record, taken before the rollout is read.
   const began = Date.now();
   const record = { name: `${began}-${process.pid}-${Math.random().toString(36).slice(2)}.json`, read: began };
+  // Listed before the rollout is read, so that a compaction which begins after this one is not there yet. A record read
+  // later than now means that the clock went back: this compaction then counts as one step further on.
+  const earlierRecords = st.records();
+  const setBacks = earlierRecords.reduce((most, r) => Math.max(most, r.setBacks || 0), 0);
+  const isBehind = earlierRecords.some(r => (r.setBacks || 0) === setBacks && r.read > began);
+  record.setBacks = setBacks + (isBehind ? 1 : 0);
   let found;
   try {
-    found = rollout(e.transcript_path);
+    found = await rollout(e.transcript_path);
   } catch (err) {
     st.save({ ...record, at: "", isUnknown: false, isComplete: false });
     throw err;
@@ -1022,10 +1112,11 @@ async function preCompact(s, e, st) {
   // A rollout that says nothing of its session may be anyone's who works under this id: it does not take the place of a
   // card that was made from the session's own, nor say that the session's compaction got none.
   const isUnknown = !found.meta.id;
-  Object.assign(record, { at: found.at, isUnknown, isComplete: !found.missing });
+  // A torn reading may have read less than an earlier one did: it does not pass for a later one on the clock's account.
+  Object.assign(record, { setBacks: found.isTorn ? setBacks : record.setBacks, at: found.at, bytes: found.bytes });
+  Object.assign(record, { isUnknown, isComplete: !found.missing });
   // There from here on: a compaction that came and got no card.
   st.save(record);
-  const earlierRecords = st.records();
   const named = st.card(earlierRecords);
   if (isUnknown && named && !named.isUnknown) {
     return { systemMessage: "segue: no handoff card (the session's rollout could not be read; the earlier card stays)" };
@@ -1036,7 +1127,7 @@ async function preCompact(s, e, st) {
   const agents = st.agents().map(a => ({ ...a, ...taskOf(lines, a.agent_id) }));
   const machine = await census(s.censusCommand, cwd);
   const holder = found.missing ? st.holder(earlierRecords, found.missing) : "";
-  const log = logSection(own, found, holder);
+  const log = logSection(own, gapNote(found, holder));
   const running = agentsSection(agents);
   const facts = machine ? "## Census at compaction\n" + fence(machine) : "";
   if (!log && !running && !facts && !transcript) return { systemMessage: "segue: no handoff card (no transcript)" };
@@ -1050,15 +1141,16 @@ async function preCompact(s, e, st) {
     `- written by ${handoff ? `codex exec (${s.model || "default model"}) from the transcript and a census of the machine`
       : "segue (the model wrote no card) from the transcript"}: a hypothesis, not the truth\n` +
     (e.transcript_path ? `- transcript: ${e.transcript_path}\n` : "") +
-    `- resume: read this card → ${log ? 'read "User log" → check both' : "check it"} against the repository's actual state → ` +
-    `carry on ${hasSection(handoff, "Next steps") ? 'from "Next steps"' : log ? "from the open requests" : "with the work it describes"}\n\n` +
+    `- resume: read this card → ${own.length ? 'read "User log" → check both' : "check it"} against the repository's actual state → ` +
+    `carry on ${hasSection(handoff, "Next steps") ? 'from "Next steps"' : own.length ? "from the open requests" : "with the work it describes"}\n\n` +
     [handoff, running, facts, log].filter(Boolean).join("\n\n") + "\n");
 
   mkdirSync(s.handoffDir, { recursive: true, mode: 0o700 });
   // Written before the model is asked: a timeout or a killed hook then still leaves a card.
   const path = createCard(s.handoffDir, `${day}-${time}-${short}`, card(""));
   const carded = {
-    ...record, path, trigger: e.trigger, agents: agents.length, hasLog: Boolean(log), holds: found.holds,
+    ...record, path, trigger: e.trigger, agents: agents.length, hasLog: own.length > 0, holds: found.holds,
+    ...(found.missing ? { missing: found.missing, isPartial: found.isPartial } : {}),
     ...(holder ? { earlier: { id: found.missing, path: holder } } : {}),
   };
   st.save(carded);
@@ -1111,13 +1203,14 @@ function sessionStart(s, e, st) {
   const card = st.card(records);
   if (!card) return {};
   const older = "may be older than the conversation: where the two differ, the conversation and the machine are right.";
-  const missed = st.missed(records, card);
+  const missed = st.missed(records, card) || (st.isReadOnly() ? "unmatched" : "");
+  const gap = gapNote(card, st.earlierCard(card));
   const additionalContext = e.source !== "compact"
     ? `A handoff card of this session is at ${card.path}. It is from before the last compaction and ${older}`
     : missed === "missed" ? `The last compaction got no handoff card. An earlier one of this session is at ${card.path}: it ${older}`
       : missed ? `A handoff card of this session is at ${card.path}. It may be from an earlier compaction: it ${older}`
         : pointer(card, s.censusCommand);
-  return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext } };
+  return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: additionalContext + (gap && ` ${gap}`) } };
 }
 
 async function handle(event, e, env) {

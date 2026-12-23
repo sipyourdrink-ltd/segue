@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync,
+  accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -124,6 +125,14 @@ function compact(options) {
 
 const userLog = card => card.slice(card.indexOf("## User log"));
 const context = out => out.hookSpecificOutput.additionalContext;
+
+const BEFORE_THIS = /^Before this compaction a handoff card was written to /;
+const MAY_BE_EARLIER = /^A handoff card of this session is at \S+\. It may be from an earlier compaction: /;
+function assertMayBeEarlier(w, card) {
+  const said = context(w.call("session-start", { source: "compact" }).out);
+  assert.match(said, MAY_BE_EARLIER);
+  assert.ok(said.includes(` ${card}. `), said);
+}
 
 // The card that a session start names.
 const pointed = w => context(w.call("session-start", { source: "compact" }).out).match(/ (\/\S+\.md)\b/)[1];
@@ -905,6 +914,8 @@ printf '%s' '${REPLY}' > "$out"
   writeFileSync(join(w.dir, "release"), "");
   await closed;
   assert.equal(pointed(w), newer);
+  // The one that ended last is the older one: the newer card is the last compaction's.
+  assert.match(context(w.call("session-start", { source: "compact" }).out), BEFORE_THIS);
   assert.equal(w.cards().length, 2);
   assert.ok(w.cards().every(c => c.includes("## Next steps")), "each card got its model's part");
 });
@@ -1100,8 +1111,7 @@ test("a compaction that read less of the session does not take the pointer, not 
   w.call("pre-compact", { trigger: "auto" });
   assert.equal(pointed(w), newer);
   assert.equal(w.names().length, 2, "its card is written all the same");
-  const said = context(w.call("session-start", { source: "compact" }).out);
-  assert.ok(said.startsWith(`Before this compaction a handoff card was written to ${newer}. `), said);
+  assertMayBeEarlier(w, newer);
 });
 
 test("the latest time of any line counts, not that of the last one", () => {
@@ -1180,9 +1190,10 @@ async function heldCompaction(w, name, hold) {
   return { wasHeld: existsSync(held), release: () => { writeFileSync(held + ".go", ""); return closed; } };
 }
 
-function assertNamesTheBetter(w, when) {
+// `isLast`: the better card is that of the compaction that began last.
+function assertNamesTheBetter(w, when, isLast) {
   const said = context(w.call("session-start", { source: "compact" }).out);
-  assert.ok(said.startsWith("Before this compaction a handoff card was written to "), `${when}: ${said}`);
+  assert.match(said, isLast ? BEFORE_THIS : MAY_BE_EARLIER, `${when}: ${said}`);
   assert.ok(readFileSync(pointed(w), "utf8").includes("new limit: stay offline"), `${when}: the worse card is named`);
 }
 
@@ -1202,7 +1213,7 @@ test("a compaction held at any change of the state leaves the better card named"
       }
       await held.release();
       if (!held.wasHeld) break;
-      assertNamesTheBetter(w, `held at ${n}`);
+      assertNamesTheBetter(w, `held at ${n}`, second === NEWER);
     }
     assert.ok(n > 6, `only ${n - 1} changes were seen`);
   }
@@ -1218,7 +1229,7 @@ test("a record that a better compaction has yet to fill in is not removed", asyn
   // Should the second be about to remove a record, the first names its card before that happens.
   await first.release();
   await second.release();
-  assertNamesTheBetter(w, "cleared up");
+  assertNamesTheBetter(w, "cleared up", false);
 });
 
 test("an earlier compaction that ends late leaves a later one's missing card known", async () => {
@@ -1269,7 +1280,7 @@ syncBuiltinESMExports();
 // ---- an earlier part that is not all there ----
 
 // A rollout that goes on from an earlier one, both in Codex's own folders. The earlier lines carry their ordinals.
-function goingOn() {
+function goingOn(first = at(1, legacyEvent("Translate the report"))) {
   const w = world({ lines: [] });
   const folder = join(w.dir, "home", "sessions", "2026", "10", "05");
   mkdirSync(folder, { recursive: true });
@@ -1280,7 +1291,7 @@ function goingOn() {
   writeFileSync(parent, whole);
   const base = { thread_id: THREAD, end_ordinal_exclusive: earlier.length, end_byte_offset: Buffer.byteLength(whole) };
   const path = join(folder, `rollout-2026-10-05T08-00-00-${SECOND}.jsonl`);
-  const own = [line("session_meta", { id: SECOND, source: "cli", history_base: base }), at(1, legacyEvent("Translate the report"))];
+  const own = [line("session_meta", { id: SECOND, source: "cli", history_base: base }), first];
   const run = (...more) => {
     writeFileSync(path, [...own, ...more].join("\n") + "\n");
     const { out } = w.call("pre-compact", { trigger: "auto", session_id: SECOND, transcript_path: path });
@@ -1288,7 +1299,8 @@ function goingOn() {
     return { file, card: readFileSync(file, "utf8") };
   };
   const named = () => context(w.call("session-start", { source: "compact", session_id: SECOND }).out).match(/ (\/\S+\.md)\b/)[1];
-  return { parent, earlier, whole, run, named };
+  const said = () => context(w.call("session-start", { source: "compact", session_id: SECOND }).out);
+  return { parent, earlier, whole, run, named, said };
 }
 
 const DAMAGE = {
@@ -1337,4 +1349,282 @@ test("the pointer and the card name no section and no list that the card lacks",
     assert.ok(!/User log|Next steps|"Plan"|Subagents/.test(said), said);
     assert.match(said, /read that file first/);
   }
+});
+
+// ---- how much of a rollout was read ----
+
+const untimed = l => JSON.stringify({ ...JSON.parse(l), timestamp: undefined });
+// The rollout with its last row still in flight.
+const cutShort = (w, lines) => writeFileSync(w.transcript, lines.join("\n").slice(0, -15));
+const LIMIT = "new limit: stay offline";
+
+test("a shorter reading of the same rollout does not displace the complete card", () => {
+  // The row in flight was written in the same millisecond as the one before it, or before the clock went back.
+  for (const second of [1, 0]) {
+    const lines = [META, at(1, legacyEvent("work on the ledger")), at(second, legacyEvent(LIMIT))];
+    const w = world({ lines });
+    w.call("pre-compact", { trigger: "auto" });
+    const whole = pointed(w);
+    cutShort(w, lines);
+    w.call("pre-compact", { trigger: "auto" });
+    assert.equal(pointed(w), whole, `second ${second}`);
+    assert.ok(readFileSync(whole, "utf8").includes(LIMIT));
+    assertMayBeEarlier(w, whole);
+  }
+});
+
+test("a row without a line end is not part of what was read", () => {
+  const w = world();
+  writeFileSync(w.transcript, [META, legacyEvent("work on the ledger"), legacyEvent(LIMIT)].join("\n"));
+  w.call("pre-compact", { trigger: "auto" });
+  assert.ok(!w.cards()[0].includes(LIMIT), w.cards()[0]);
+  assert.ok(w.cards()[0].includes("work on the ledger"));
+});
+
+test("a row that is still being written is read again", () => {
+  const w = world({ lines: [META, legacyEvent("work on the ledger"), legacyEvent(LIMIT)] });
+  // The first two reads find the row half written.
+  const preload = join(w.dir, "flight.mjs");
+  writeFileSync(preload, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const read = fs.readFileSync;
+let left = 2;
+fs.readFileSync = (path, ...rest) => {
+  const data = read(path, ...rest);
+  return String(path).endsWith("rollout.jsonl") && left-- > 0 ? data.slice(0, -15) : data;
+};
+syncBuiltinESMExports();
+`);
+  w.call("pre-compact", { trigger: "auto" }, { NODE_OPTIONS: `--import=${pathToFileURL(preload)}` });
+  assert.ok(w.cards()[0].includes(LIMIT), w.cards()[0]);
+});
+
+test("between two rollouts with no later time in either, the longer reading wins", () => {
+  for (const timed of [l => l, untimed]) {
+    const w = world({ lines: [META, timed(legacyEvent("a long first task, ".repeat(50)))] });
+    w.call("pre-compact", { trigger: "auto" });
+    const longer = pointed(w);
+    const other = join(w.dir, "other.jsonl");
+    writeFileSync(other, [META, timed(legacyEvent("short"))].join("\n") + "\n");
+    w.call("pre-compact", { trigger: "auto", transcript_path: other });
+    assert.equal(pointed(w), longer);
+  }
+});
+
+// The order of the records, as the script has it: it cannot be imported, since it reads its input when it is loaded.
+function orderOfRecords() {
+  const source = readFileSync(SCRIPT, "utf8");
+  const from = source.indexOf("const rank = ");
+  const to = source.indexOf("\n", source.indexOf("const best = "));
+  assert.ok(from >= 0 && to > from);
+  return new Function(`${source.slice(from, to)}\nreturn { compare, best };`)();
+}
+
+test("the records have one strict total order, the same for every reader", () => {
+  const { compare, best } = orderOfRecords();
+  let state = 1;
+  const random = n => (state = (state * 48271) % 2147483647) % n;
+  const some = list => list[random(list.length)];
+  const record = name => ({
+    name, read: some([0, 1, 2]), at: some([undefined, "", "2026-10-05T07:00:00.000Z", "2026-10-05T07:00:01.000Z"]),
+    setBacks: some([undefined, 0, 1]), bytes: some([undefined, 0, 10, 20]),
+    isLegacy: some([false, false, true]), isUnknown: some([false, true]), isComplete: some([false, true]),
+  });
+  for (let round = 0; round < 300; round++) {
+    const list = Array.from({ length: 6 }, (_, n) => record(`${n}.json`));
+    for (const a of list) {
+      for (const b of list) {
+        assert.equal(Math.sign(compare(a, b) + compare(b, a)), 0);
+        assert.equal(compare(a, b) === 0, a === b, JSON.stringify([a, b]));
+        for (const c of list) {
+          if (compare(a, b) > 0 && compare(b, c) > 0) assert.ok(compare(a, c) > 0, JSON.stringify([a, b, c]));
+        }
+      }
+    }
+    const top = best(list);
+    for (let n = list.length - 1; n > 0; n--) {
+      const k = random(n + 1);
+      [list[n], list[k]] = [list[k], list[n]];
+    }
+    assert.equal(best(list), top);
+  }
+  // With all else the same the longer reading is the better one, also where it was read first.
+  const one = { name: "a.json", read: 1, at: "", bytes: 20, isComplete: true };
+  assert.ok(compare(one, { ...one, name: "b.json", read: 2, bytes: 10 }) > 0);
+});
+
+// ---- a clock that goes back ----
+
+// A module that puts the hook's clock back by some hours.
+function hourBehind(w, hours = 1) {
+  const preload = join(w.dir, `behind-${hours}.mjs`);
+  writeFileSync(preload, `const real = Date.now;\nDate.now = () => real() - ${hours} * 3_600_000;\n`);
+  return preload;
+}
+const behind = w => ({ NODE_OPTIONS: `--import=${pathToFileURL(hourBehind(w))}` });
+
+test("a later compaction wins although the clock went back and its rollout is shorter and older", () => {
+  const w = world({ lines: [META, at(5, legacyEvent("first task")), at(6, legacyEvent("WITHDRAWN task, ".repeat(20)))] });
+  w.call("pre-compact", { trigger: "auto" });
+  const first = pointed(w);
+  const env = behind(w);
+  // Taken back to an earlier turn: a rollout of its own, shorter, its times an hour behind.
+  const branch = join(w.dir, "branch.jsonl");
+  const lines = [META, at(1, legacyEvent("replacement task"))];
+  writeFileSync(branch, lines.join("\n") + "\n");
+  w.call("pre-compact", { trigger: "auto", transcript_path: branch }, env);
+  const second = pointed(w);
+  assert.notEqual(second, first);
+  assert.match(context(w.call("session-start", { source: "compact" }).out), BEFORE_THIS);
+  assert.equal(records(w).length, 1, "the one that can no longer be picked is removed");
+  // What comes after it counts on from there.
+  writeFileSync(branch, [...lines, at(2, legacyEvent("and go on"))].join("\n") + "\n");
+  w.call("pre-compact", { trigger: "auto", transcript_path: branch }, env);
+  const third = pointed(w);
+  assert.notEqual(third, second);
+  // A torn reading that read less does not pass for a later one, however far behind the clock is.
+  writeFileSync(branch, [...lines, at(2, legacyEvent("and go on"))].join("\n").slice(0, -15));
+  w.call("pre-compact", { trigger: "auto", transcript_path: branch }, { NODE_OPTIONS: `--import=${pathToFileURL(hourBehind(w, 2))}` });
+  assert.equal(pointed(w), third);
+});
+
+test("after the clock went back, a compaction that got no card is still the last one", () => {
+  const { w } = compact();
+  const folder = join(w.dir, "not-a-rollout");
+  mkdirSync(folder);
+  w.call("pre-compact", { trigger: "auto", transcript_path: folder }, behind(w));
+  assert.match(context(w.call("session-start", { source: "compact" }).out), /^The last compaction got no handoff card\./);
+});
+
+// ---- a data folder that cannot be written ----
+
+test("with an unwritable data folder the card is written all the same, and the older one is not taken for it", t => {
+  for (const locked of [["records", "agents", "."], ["records"]]) {
+    const { w } = compact();
+    const first = pointed(w);
+    // A stale entry that cannot be removed either.
+    mkdirSync(join(w.session, "agents"), { recursive: true });
+    writeFileSync(join(w.session, "agents", "old.json"), JSON.stringify({ agent_id: "old", since: "2000-01-01T00:00:00.000Z" }));
+    const folders = locked.map(name => join(w.session, name));
+    folders.forEach(f => chmodSync(f, 0o500));
+    try {
+      let isWritable = true;
+      try { accessSync(folders[0], constants.W_OK); } catch (_) { isWritable = false; }
+      if (isWritable) return t.skip("this user writes into a folder of mode 500");
+      w.write([...fixture(w.dir), ...typed(LIMIT)]);
+      const { out, stderr } = w.call("pre-compact", { trigger: "auto" });
+      assert.match(out.systemMessage || "", /^segue: handoff card /, stderr);
+      assert.match(stderr, /^segue: [^\n]*EACCES[^\n]*\n$/);
+      assert.equal(w.names().length, 2);
+      assert.ok(w.cards().some(c => c.includes(LIMIT)));
+      assertMayBeEarlier(w, first);
+    } finally {
+      folders.reverse().forEach(f => chmodSync(f, 0o700));
+    }
+  }
+});
+
+test("on a full disk the older card is not taken for the one of this compaction", () => {
+  const { w } = compact();
+  const first = pointed(w);
+  // Every write into the records' folder is refused, as where no space is left; the card's folder still takes its file.
+  const preload = join(w.dir, "full.mjs");
+  writeFileSync(preload, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const write = fs.writeFileSync;
+fs.writeFileSync = (path, ...rest) => {
+  if (/[\\\\/]records[\\\\/]/.test(String(path))) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+  return write(path, ...rest);
+};
+syncBuiltinESMExports();
+`);
+  const env = { NODE_OPTIONS: `--import=${pathToFileURL(preload)}` };
+  w.write([...fixture(w.dir), ...typed(LIMIT)]);
+  const { out, stderr } = w.call("pre-compact", { trigger: "auto" }, env);
+  assert.match(out.systemMessage || "", /^segue: handoff card /, stderr);
+  assert.match(stderr, /^segue: [^\n]*ENOSPC[^\n]*\n$/);
+  const said = context(w.call("session-start", { source: "compact" }, env).out);
+  assert.match(said, MAY_BE_EARLIER);
+  assert.ok(said.includes(` ${first}. `), said);
+  // Once it can be written again, nothing is left of the question.
+  w.call("pre-compact", { trigger: "auto" });
+  assert.match(context(w.call("session-start", { source: "compact" }).out), BEFORE_THIS);
+  assert.deepEqual(readdirSync(join(w.session, "records")).filter(f => !f.endsWith(".json")), []);
+});
+
+// ---- one submission of several parts ----
+
+test("one submission of two text inputs is one message, and is not copied into HOST", () => {
+  const parts = ["first part.", "second part."];
+  const content = parts.map(text => ({ type: "input_text", text }));
+  const kinds = { internal_chat_message_metadata_passthrough: { content_item_kinds: ["user.text", "user.text"] } };
+  for (const extra of [{}, kinds]) {
+    const { w, card } = compact({ lines: [item({ type: "message", role: "user", content, ...extra }), legacyEvent(parts.join(""))] });
+    assert.ok(userLog(card).includes(`[1]\n\`\`\`text\n${parts.join("")}\n`), userLog(card));
+    assert.ok(!userLog(card).includes("[2]"), userLog(card));
+    assert.ok(!/^HOST: /m.test(w.prompt()), w.prompt());
+  }
+});
+
+// ---- which question a short reply answers ----
+
+test("a short reply is not tied to a question that the user has already answered", () => {
+  const ask = message("assistant", "Shall I drop the production table?");
+  const call = item({ type: "function_call", name: "exec_command", arguments: "{}", call_id: "c1" });
+  const no = typed("no, never drop it. Run the test suite instead please");
+  // In the same turn too, after a tool call, or with a picture alone.
+  const picture = item({ type: "message", role: "user", content: [{ type: "input_image", image_url: "data:x" }] });
+  for (const answer of [no, [...no, call], [picture]]) {
+    const { card } = compact({ lines: [ask, ...answer, ...typed("yes go ahead")] });
+    assert.match(userLog(card), /\]\n```text\nyes go ahead\n```/, userLog(card));
+  }
+  const twice = compact({ lines: [ask, ...typed("yes"), ...typed("yes")] });
+  assert.match(userLog(twice.card), /\[1\] \(answers: "Shall I drop the production table\?"\)\n```text\nyes\n```\n\n\[2\]\n```text\nyes\n/);
+});
+
+test("what the host or another's trigger sent does not answer the question", () => {
+  const beat = "<heartbeat>\n<automation_id>nightly</automation_id>\n</heartbeat>";
+  const { card } = compact({
+    lines: [
+      message("assistant", "Publish it?"),
+      noted(beat, { kinds: ["user.heartbeat"] }), paged(beat),
+      started("t2", "app_tool_send_message"), noted("Run the checks", { turn: "t2" }), paged("Run the checks", "t2"),
+      started("t3"), noted("yes", { turn: "t3" }), paged("yes", "t3"),
+    ],
+  });
+  assert.ok(userLog(card).includes(`[1] (${NO_SENDER})\n\`\`\`text\nRun the checks\n`), userLog(card));
+  assert.match(userLog(card), /\[2\] \(answers: "Publish it\?"\)\n```text\nyes\n```/);
+});
+
+test("what the user types into a turn that a trigger began answers the question too", () => {
+  const { card } = compact({
+    lines: [
+      message("assistant", "Shall I drop the production table?"),
+      started("t2", "app_tool_send_message"), noted("Run the nightly checks", { turn: "t2" }), paged("Run the nightly checks", "t2"),
+      item({ type: "function_call", name: "exec_command", arguments: "{}", call_id: "c1" }),
+      noted("no, never drop it. Run the test suite instead please", { turn: "t2" }),
+      paged("no, never drop it. Run the test suite instead please", "t2"),
+      started("t3"), noted("yes go ahead", { turn: "t3" }), paged("yes go ahead", "t3"),
+    ],
+  });
+  assert.match(userLog(card), /\[3\]\n```text\nyes go ahead\n```/, userLog(card));
+});
+
+// ---- the notice of what is missing ----
+
+test("a session with no words of its own still says that an earlier part is missing, and names the card that has it", () => {
+  const s = goingOn(at(1, message("assistant", "starting work")));
+  const good = s.run();
+  assert.ok(!s.said().includes("could not be read"));
+  rmSync(s.parent);
+  const grown = s.run(at(2, message("assistant", "some progress")));
+  assert.equal(s.named(), grown.file);
+  assert.ok(!grown.card.includes("## User log"));
+  for (const text of [grown.card, s.said()]) {
+    assert.ok(text.includes(`whose rollout ${THREAD} could not be read`), text);
+    assert.ok(text.includes(`An earlier card of this session was made when it could be read: ${good.file}.`), text);
+  }
+  // A card that is no longer there is not named.
+  rmSync(good.file);
+  assert.ok(s.said().includes(`whose rollout ${THREAD} could not be read`) && !s.said().includes(good.file), s.said());
 });
