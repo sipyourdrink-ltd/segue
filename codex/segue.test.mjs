@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import * as zlib from "node:zlib";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -194,7 +194,7 @@ test("a compaction that got no card does not leave the one before it as its own"
   const { out, stderr } = w.call("pre-compact", { trigger: "auto", transcript_path: folder });
   assert.deepEqual(out, {});
   assert.match(stderr, /^segue: EISDIR/);
-  assert.deepEqual(w.call("session-start", { source: "compact" }).out, {});
+  assert.match(context(w.call("session-start", { source: "compact" }).out), /^The last compaction got no handoff card\./);
 });
 
 test("only a card in the handoff folder is named", () => {
@@ -327,8 +327,12 @@ test("the record of what was typed decides, in paginated and legacy history", ()
     [userEvent("First thing: keep the API stable"), userEvent(typed)],
     [line("event_msg", { type: "user_message", message: "First thing: keep the API stable" }), line("event_msg", { type: "user_message", message: typed })],
   ]) {
+    const plugin = item({
+      type: "message", role: "user", content: [{ type: "input_text", text: harness }],
+      internal_chat_message_metadata_passthrough: { content_item_kinds: ["plugins.context"] },
+    });
     const { card } = compact({
-      lines: [message("user", "First thing: keep the API stable"), events[0], message("user", harness), message("user", typed), events[1]],
+      lines: [message("user", "First thing: keep the API stable"), events[0], plugin, message("user", typed), events[1]],
     });
     const log = userLog(card);
     assert.match(log, /\[1\]\n```text\nFirst thing: keep the API stable\n```/);
@@ -402,19 +406,19 @@ test("a rollback takes its turns out of the card and out of the prompt", () => {
 // next one goes on from and the lines that came after that point.
 function continued(parts, last) {
   const w = world({ lines: [] });
-  const place = (day, name) => {
-    const dir = join(w.dir, "home", "sessions", "2026", "10", day);
+  const place = (day, name, root = "sessions") => {
+    const dir = join(w.dir, "home", root, "2026", "10", day);
     mkdirSync(dir, { recursive: true });
     return join(dir, name);
   };
   const thread = "01a1f809-3dff-7e30-b072-0824ae3d740f";
   let base;
   const meta = () => line("session_meta", { id: thread, source: "cli", history_mode: "paginated", ...(base ? { history_base: base } : {}) });
-  parts.forEach(({ id, kept, after = [], isPacked, isLost }, i) => {
+  parts.forEach(({ id, kept, after = [], isPacked, isLost, isArchived }, i) => {
     const head = [meta(), ...kept].join("\n") + "\n";
     const data = Buffer.from(head + after.map(l => l + "\n").join(""));
     const name = `rollout-2026-10-0${i + 1}T07-00-00-${id === thread ? id : `${thread}_${id}`}.jsonl`;
-    if (!isLost) writeFileSync(place(`0${i + 1}`, isPacked ? `${name}.zst` : name), isPacked ? zlib.zstdCompressSync(data) : data);
+    if (!isLost) writeFileSync(place(`0${i + 1}`, isPacked ? `${name}.zst` : name, isArchived ? "archived_sessions" : "sessions"), isPacked ? zlib.zstdCompressSync(data) : data);
     base = { thread_id: id, end_ordinal_exclusive: kept.length + 1, end_byte_offset: Buffer.byteLength(head) };
   });
   const path = place("09", `rollout-2026-10-09T07-00-00-${thread}_01a1f900-0000-7000-8000-000000000009.jsonl`);
@@ -432,6 +436,12 @@ test("a session taken back to an earlier turn has what was said before it", () =
   ], typed("Translate the report"));
   assert.match(userLog(card), /\[1\]\n```text\nNever touch the żłób database 🙂\n```\n\n\[2\][^\n]*\n```text\nWrite the report\n```\n\n\[3\][^\n]*\n```text\nTranslate the report\n```/);
   for (const text of [card, w.prompt()]) assert.ok(!/backups|Publish it now|could not be read/.test(text), text);
+});
+
+test("an earlier part is found among the archived sessions too", () => {
+  const { card } = continued([{ id: THREAD, kept: typed("Never touch the database"), isArchived: true }], typed("Translate the report"));
+  assert.match(userLog(card), /\nNever touch the database\n/);
+  assert.ok(!card.includes("could not be read"));
 });
 
 test("an earlier part that cannot be read is named as missing", () => {
@@ -497,13 +507,18 @@ test("passwords in quotes, in variables and in the card's own head are masked", 
 });
 
 test("masking and reading take time in proportion to the text", () => {
-  const texts = ["a-", "a.", "eyJ-", 'token="', "<system-reminder>\n"].map(piece => piece.repeat(40_000));
-  const w = world({ lines: [message("user", "Look at this."), ...texts.map(text => message("user", text)), message("assistant", texts.join("\n"))] });
-  const start = Date.now();
-  w.call("pre-compact", { trigger: "auto" });
-  assert.equal(w.cards().length, 1);
-  // In proportion to the square of the length, it would be a minute.
-  assert.ok(Date.now() - start < 15_000, `${Date.now() - start} ms`);
+  const taken = size => {
+    const texts = ["a-", "a.", "eyJ-", 'token="', "<system-reminder>\n"].map(piece => piece.repeat(size));
+    const w = world({ lines: [message("user", "Look at this."), ...texts.map(text => message("user", text)), message("assistant", texts.join("\n"))] });
+    const start = Date.now();
+    w.call("pre-compact", { trigger: "auto" });
+    assert.equal(w.cards().length, 1);
+    return Date.now() - start;
+  };
+  // Eight times the text: about eight times as long at most, where the square of the length would be sixty-four.
+  const small = Math.max(taken(5_000), 200);
+  const large = taken(40_000);
+  assert.ok(large < 24 * small, `${small} ms, then ${large} ms`);
 });
 
 test("the secret patterns are the ones the Claude Code side uses", () => {
@@ -557,14 +572,14 @@ test("compactions at the same moment each get a card of their own", async () => 
   assert.equal(w.names().length, sessions.length);
 });
 
-test("a model that does not stop when asked is made to, with what it started", () => {
+test("a model that does not stop when asked is made to, with what it started", async () => {
   const w = world();
-  writeFileSync(w.env.SEGUE_CODEX_BIN, `#!/bin/sh\ntrap '' TERM\ncat > /dev/null\nsleep 60 &\necho $! > "${w.dir}/child.txt"\nsleep 60\n`);
-  const from = Date.now();
+  // Longer than the test's own limit for a call: a hook that waited for it would be killed.
+  writeFileSync(w.env.SEGUE_CODEX_BIN, `#!/bin/sh\ntrap '' TERM\ncat > /dev/null\nsleep 300 &\necho $! > "${w.dir}/child.txt"\nsleep 300\n`);
   const { out } = w.call("pre-compact", { trigger: "auto" }, { SEGUE_TIMEOUT_SECONDS: "1" });
-  assert.ok(Date.now() - from < 12_000, `${Date.now() - from} ms`);
   assert.match(out.systemMessage, /\(without the model's part: codex exec failed\)/);
-  assert.throws(() => process.kill(Number(w.file("child.txt")), 0), { code: "ESRCH" });
+  const pid = Number(w.file("child.txt"));
+  await until("the descendant to end", () => isGone(pid));
 });
 
 for (const [name, options, env] of [
@@ -617,13 +632,22 @@ test("corrupt state files do not stop the card or the session", () => {
 
 test("inside segue's own codex exec every hook does nothing", () => {
   const w = world();
-  for (const event of ["pre-compact", "session-start", "subagent-start"]) {
-    // Without an agent's id: that alone would keep a compaction out.
-    const more = event === "subagent-start" ? { agent_id: "agent-7" } : {};
-    assert.deepEqual(w.call(event, { trigger: "auto", source: "compact", ...more }, { SEGUE_NESTED: "1" }).out, {});
-  }
+  const nested = () => {
+    for (const event of ["pre-compact", "session-start", "subagent-start", "subagent-stop"]) {
+      // A compaction without an agent's id: that alone would keep it out.
+      const more = event.startsWith("subagent") ? { agent_id: event === "subagent-stop" ? "agent-7" : "agent-8" } : {};
+      assert.deepEqual(w.call(event, { trigger: "auto", source: "compact", ...more }, { SEGUE_NESTED: "1" }).out, {});
+    }
+  };
+  nested();
   assert.ok(!existsSync(w.env.PLUGIN_DATA));
   assert.deepEqual(w.names(), []);
+  w.call("subagent-start", { agent_id: "agent-7" });
+  w.call("pre-compact", { trigger: "auto" });
+  const state = () => [readFileSync(join(w.session, "card.json"), "utf8"), readdirSync(join(w.session, "agents")), w.names()];
+  const before = state();
+  nested();
+  assert.deepEqual(state(), before);
 });
 
 test("garbage stdin, unknown events and an unwritable card folder are harmless", () => {
@@ -661,4 +685,248 @@ test("codex exec is called the documented way", () => {
   argv = w.argv();
   assert.equal(argv[argv.indexOf("-m") + 1], "cheap");
   assert.ok(w.cards().some(c => /written by codex exec \(cheap\)/.test(c)));
+});
+
+// ---- which message is whose ----
+
+const paged = (text, turn) => line("event_msg", { type: "item_completed", turn_id: turn, item: { type: "UserMessage", id: "u", content: [{ type: "text", text }] } });
+const started = (turn, trigger = "composer") =>
+  line("event_msg", { type: "task_started", turn_id: turn, turn_attribution: { turn_id: turn, turn_trigger: trigger } });
+// A user-role item with Codex's own note of what each part is and which turn it came in.
+const noted = (text, { kinds = ["user.text"], turn } = {}) => item({
+  type: "message", role: "user", content: [{ type: "input_text", text }],
+  internal_chat_message_metadata_passthrough: { content_item_kinds: kinds, ...(turn ? { turn_id: turn } : {}) },
+});
+const NO_SENDER = "the host does not say who sent it";
+
+test("a later answer of the same words is its own message, whichever kind of record it left", () => {
+  for (const [first, second] of [[legacyEvent, userEvent], [userEvent, legacyEvent]]) {
+    const lines = [
+      message("user", "yes"), first("yes"), message("assistant", "They pass. Publish it?"),
+      message("user", "yes"), second("yes"),
+    ];
+    const { card, w } = compact({ lines: [...typed("Release version two"), message("assistant", "Run the tests first?"), ...lines] });
+    assert.match(userLog(card), /\[2\] \(answers: "Run the tests first\?"\)\n```text\nyes\n```\n\n\[3\] \(answers: "They pass\. Publish it\?"\)/);
+    assert.equal(w.prompt().match(/^USER: yes$/gm).length, 2);
+  }
+  // Two records with nothing but an answer between them, and no item beside either.
+  for (const [first, second] of [[legacyEvent, userEvent], [userEvent, legacyEvent]]) {
+    const { card } = compact({
+      lines: [...typed("Release version two"), message("assistant", "Run the tests first?"), first("yes"), message("assistant", "They pass. Publish it?"), second("yes")],
+    });
+    assert.match(userLog(card), /\[2\] \(answers: "Run the tests first\?"\)\n```text\nyes\n```\n\n\[3\] \(answers: "They pass\. Publish it\?"\)/);
+  }
+  // Sent twice in a row: nothing stands between the two.
+  const twice = compact({ lines: [...typed("Release version two"), message("assistant", "Run the tests first?"), ...typed("yes"), ...typed("yes")] });
+  assert.equal(twice.w.prompt().match(/^USER: yes$/gm).length, 2);
+  assert.equal(userLog(twice.card).match(/^yes$/gm).length, 2);
+  // The two answers stand on either side of the point a session was taken back to.
+  const { card } = continued(
+    [{ id: THREAD, kept: [...typed("Release version two"), message("assistant", "Run the tests first?"), message("user", "yes"), legacyEvent("yes")] }],
+    [message("assistant", "They pass. Publish it?"), message("user", "yes"), userEvent("yes")],
+  );
+  assert.match(userLog(card), /\[3\] \(answers: "They pass\. Publish it\?"\)\n```text\nyes\n```/);
+  // Nothing was said in between: the change of turn alone separates them.
+  const turns = compact({ lines: [started("t1"), legacyEvent("continue"), started("t2"), paged("continue", "t2")] });
+  assert.match(userLog(turns.card), /\[2\]/);
+});
+
+test("a message whose record of typing is missing is kept, unverified, wherever it stands", () => {
+  const { card, w } = compact({
+    lines: [
+      message("user", "Never delete the archive"), message("assistant", "Understood"),
+      ...typed("Now tidy the folder"), message("assistant", "Done"),
+      noted("# AGENTS.md instructions\nbe brief", { kinds: ["agents_md.instructions"] }),
+      noted("Notes of a plugin, in words no pattern knows", { kinds: ["plugins.notes"] }),
+      noted("Keep the newest file"), message("assistant", "Kept"),
+      ...typed("Go on"),
+    ],
+  });
+  const log = userLog(card);
+  assert.ok(log.includes(`[1] (${NO_SENDER})\n\`\`\`text\nNever delete the archive\n`), log);
+  assert.ok(log.includes(`[3] (${NO_SENDER} · answers: "Done")\n\`\`\`text\nKeep the newest file\n`), log);
+  assert.ok(!log.includes("AGENTS.md") && !log.includes("no pattern knows") && !log.includes("[5]"), log);
+  assert.match(w.prompt(), /^USER\?: Never delete the archive$/m);
+  assert.match(w.prompt(), /^HOST: Notes of a plugin/m);
+});
+
+test("a rollback of one of two turns with the same words leaves the other", () => {
+  for (const turn of [
+    id => [started(id), noted("continue", { turn: id }), paged("continue", id)],
+    id => [started(id), paged("continue", id)],
+    () => typed("continue"),
+    () => [message("user", "continue")],
+  ]) {
+    const { card } = compact({ lines: [...typed("base"), ...turn("t1"), ...turn("t2"), rollback(1)] });
+    assert.equal(userLog(card).match(/^continue$/gm)?.length, 1, userLog(card));
+  }
+});
+
+test("what an automation or another agent sent is not taken for the user's own word", () => {
+  const beat = "<heartbeat>\n  <automation_id>nightly</automation_id>\n  <current_time_iso>2026-10-05T07:00:00Z</current_time_iso>\n" +
+    "  <instructions>\nPublish the build\n  </instructions>\n</heartbeat>";
+  const marked = compact({
+    lines: [
+      ...typed("Watch the build"),
+      started("t2", "automation_heartbeat_scheduled"),
+      noted(beat, { kinds: ["user.heartbeat"], turn: "t2" }), paged(beat, "t2"),
+    ],
+  });
+  assert.ok(!userLog(marked.card).includes("Publish the build"), userLog(marked.card));
+  assert.match(marked.w.prompt(), /^HOST: <heartbeat>/m);
+  assert.ok(!/USER\??: <heartbeat>/.test(marked.w.prompt()));
+  for (const trigger of ["automation_heartbeat_scheduled", "app_tool_send_message", "app_tool_create_thread"]) {
+    const { card } = compact({ lines: [started("t1", trigger), noted("Publish the build", { turn: "t1" }), paged("Publish the build", "t1")] });
+    assert.ok(userLog(card).includes(`[1] (${NO_SENDER})\n`), trigger);
+    // The turn started on a task record alone, as in legacy history.
+    const legacy = compact({ lines: [started("t1", trigger), message("user", "Publish the build"), legacyEvent("Publish the build")] });
+    assert.ok(userLog(legacy.card).includes(`[1] (${NO_SENDER})\n`), trigger);
+  }
+  // The scheduler's envelope with nothing to say who sent it.
+  assert.ok(userLog(compact({ lines: typed(beat) }).card).includes(`[1] (${NO_SENDER})\n`));
+  const mine = compact({ lines: [started("t1", "composer"), noted("Publish the build", { turn: "t1" }), paged("Publish the build", "t1")] });
+  assert.match(userLog(mine.card), /\[1\]\n```text\nPublish the build\n/);
+});
+
+test("a message is shown as it was submitted, the indent of its first line too", () => {
+  const text = "\n  \n    indented first line\n  next\n\n";
+  for (const lines of [typed(text), [message("user", text)]]) {
+    const { card } = compact({ lines });
+    assert.ok(userLog(card).includes("```text\n    indented first line\n  next\n```"), userLog(card));
+  }
+  // Which message it is does not depend on the white space.
+  const { card } = compact({ lines: [message("user", "  keep it small"), userEvent("keep it small\n")] });
+  assert.ok(!userLog(card).includes("[2]") && !userLog(card).includes(NO_SENDER));
+});
+
+// ---- which card is the session's ----
+
+const pointed = w => JSON.parse(readFileSync(join(w.session, "card.json"), "utf8")).path;
+const until = async (what, isTrue) => {
+  for (let left = 600; !isTrue(); left--) {
+    assert.ok(left > 0, `gave up waiting for ${what}`);
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+};
+
+test("a compaction that finishes late leaves a newer one's card named", async () => {
+  const w = world();
+  // The first call of the model waits to be released; the second answers at once.
+  writeFileSync(w.env.SEGUE_CODEX_BIN, `#!/bin/sh
+cat > /dev/null
+while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done
+if [ ! -e "${w.dir}/first" ]; then
+  : > "${w.dir}/first"
+  n=0; while [ ! -e "${w.dir}/release" ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done
+fi
+printf '%s' '${REPLY}' > "$out"
+`);
+  const child = spawn(process.execPath, [SCRIPT, "pre-compact"], { env: w.env, stdio: ["pipe", "ignore", "ignore"] });
+  const closed = new Promise(resolve => child.on("close", resolve));
+  child.stdin.end(JSON.stringify({ session_id: "sess-1", transcript_path: w.transcript, cwd: w.dir, trigger: "auto" }));
+  await until("the first model call", () => existsSync(join(w.dir, "first")));
+  w.write([...fixture(w.dir), ...typed("new limit: stay offline")]);
+  w.call("pre-compact", { trigger: "auto" });
+  const newer = pointed(w);
+  writeFileSync(join(w.dir, "release"), "");
+  await closed;
+  assert.equal(pointed(w), newer);
+  assert.equal(w.cards().length, 2);
+  assert.ok(w.cards().every(c => c.includes("## Next steps")), "each card got its model's part");
+});
+
+test("a compaction without a readable rollout leaves the session's card as it was", () => {
+  const { w } = compact();
+  const before = readFileSync(join(w.session, "card.json"), "utf8");
+  for (const [transcript_path, env] of [[null, {}], [null, { SEGUE_CENSUS_COMMAND: "echo busy" }], [join(w.dir, "gone.jsonl"), {}]]) {
+    const { out } = w.call("pre-compact", { trigger: "auto", transcript_path }, env);
+    assert.match(out.systemMessage, /^segue: no handoff card \(/);
+    assert.equal(readFileSync(join(w.session, "card.json"), "utf8"), before);
+    assert.equal(w.names().length, 1);
+    const said = context(w.call("session-start", { source: "compact" }).out);
+    assert.match(said, /^The last compaction got no handoff card\./);
+    assert.ok(said.includes(pointed(w)) && /may be older than the conversation/.test(said), said);
+  }
+  w.call("pre-compact", { trigger: "auto" });
+  assert.match(context(w.call("session-start", { source: "compact" }).out), /^Before this compaction a handoff card was written to /);
+});
+
+test("nor does it take the place of a card that an earlier version of segue named", () => {
+  const { w } = compact();
+  const path = join(w.session, "card.json");
+  const { isUnknown, ...earlier } = JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(isUnknown, false);
+  writeFileSync(path, JSON.stringify(earlier));
+  w.call("pre-compact", { trigger: "auto", transcript_path: null }, { SEGUE_CENSUS_COMMAND: "echo busy" });
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), earlier);
+  assert.equal(w.names().length, 1);
+});
+
+test("with no card yet, a session without a rollout still gets one of the machine's state", () => {
+  const w = world();
+  const census = { SEGUE_CENSUS_COMMAND: "echo busy" };
+  for (let n = 1; n <= 2; n++) {
+    w.call("pre-compact", { trigger: "auto", transcript_path: null }, census);
+    assert.equal(w.names().length, n);
+    assert.match(context(w.call("session-start", { source: "compact" }).out), /^Before this compaction a handoff card was written to /);
+  }
+});
+
+// ---- the processes and the files ----
+
+const isGone = pid => { try { process.kill(pid, 0); return false; } catch (err) { return err.code === "ESRCH"; } };
+
+test("a descendant that outlives the model's process is made to stop too", async () => {
+  // With the pipes of the model held open, and with pipes of its own.
+  for (const redirect of ["", ">/dev/null 2>&1"]) {
+    const w = world();
+    writeFileSync(w.env.SEGUE_CODEX_BIN, `#!/bin/sh
+cat > /dev/null
+sh -c 'trap "" TERM; echo $$ > "${w.dir}/child.txt"; exec sleep 300' ${redirect} &
+trap 'exit 0' TERM
+wait
+`);
+    w.call("pre-compact", { trigger: "auto" }, { SEGUE_TIMEOUT_SECONDS: "2" });
+    const pid = Number(w.file("child.txt"));
+    await until("the descendant to end", () => isGone(pid));
+  }
+});
+
+test("a folder that takes no hard links still gets cards, none written over another", () => {
+  const w = world();
+  const preload = join(w.dir, "no-links.mjs");
+  writeFileSync(preload, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+fs.linkSync = () => { throw Object.assign(new Error("no links here"), { code: process.env.LINK_ERROR }); };
+syncBuiltinESMExports();
+`);
+  for (const code of ["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK", "EXDEV"]) {
+    const { out, stderr } = w.call("pre-compact", { trigger: "auto" }, { NODE_OPTIONS: `--import=${pathToFileURL(preload)}`, LINK_ERROR: code });
+    assert.match(out.systemMessage || "", /^segue: handoff card /, `${code} ${stderr}`);
+  }
+  assert.equal(w.names().length, 6);
+  assert.ok(w.names().every(f => f.endsWith(".md")));
+  for (const card of w.cards()) assert.match(card, /## Next steps/);
+  assert.equal(statSync(join(w.env.SEGUE_HANDOFF_DIR, w.names()[0])).mode & 0o777, 0o600);
+});
+
+test("a reply that is not shaped as a card does not become one", () => {
+  const refusal = "I cannot prepare this hand-over for you, and here is a long account of why that is so. ".repeat(4);
+  for (const reply of [
+    `<summary>s</summary><handoff>${refusal}</handoff>`,
+    `<summary>s</summary><handoff>## Goal and repo\n${refusal}</handoff>`,
+    `<handoff>${CARD}</handoff>`,
+  ]) {
+    const w = world();
+    shim(w.dir, { reply });
+    const { out } = w.call("pre-compact", { trigger: "auto" });
+    assert.match(out.systemMessage, /\(without the model's part: a reply without a card\)$/, reply.slice(0, 60));
+    assert.ok(!w.cards()[0].includes("I cannot"));
+  }
+  // The pointer names the sections that the card has, and no others.
+  const w = world();
+  shim(w.dir, { reply: `<summary>s</summary><handoff>## Goal and repo\nsegue\n## Traps\n${"- none seen so far\n".repeat(20)}</handoff>` });
+  w.call("pre-compact", { trigger: "auto" });
+  const said = context(w.call("session-start", { source: "compact" }).out);
+  assert.ok(!said.includes("Next steps") && !said.includes('"Plan"'), said);
 });

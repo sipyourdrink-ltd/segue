@@ -119,7 +119,10 @@ const ROLES = /^([ \t]*(?:USER\??|ASSISTANT|TOOL|HOST))(?=:)/gm;
 const inert = s => s.replace(PROMPT_TAGS, "‹").replace(ROLES, "$1 (quoted)");
 const quoted = s => inert(clipMiddle(s, TOOL_TEXT_CHARS));
 
+// Which message a text is does not depend on its white space; what is shown keeps the indent of its first line, without
+// the blank lines around the text, as hooks/userlog.ts does.
 const squash = s => s.replace(/\s+/g, " ").trim();
+const edges = s => s.replace(/^(?:[^\S\n]*\n)+/, "").trimEnd();
 const wordCount = s => s.split(/\s+/).filter(Boolean).length;
 
 // ---- secrets: the same patterns and order as hooks/register.ts; a test compares the two ----
@@ -259,16 +262,17 @@ const MY_REQUEST = /^## My request(?: for Codex)?:[ \t]*\n?/m;
 
 // What the person said in a message: the answers in a question reply, the request under a file list, or all of it.
 function saidIn(text) {
-  const reply = text.match(QUESTION_REPLY);
+  const bare = text.trim();
+  const reply = bare.match(QUESTION_REPLY);
   if (reply) {
     try {
       const answers = [].concat(JSON.parse(reply[1])).filter(a => a && a.answer);
       return answers.map(a => ({ text: String(a.answer), to: String(a.question || "") }));
     } catch (_) { /* kept whole */ }
   }
-  if (ATTACHED.test(text)) {
-    const at = text.match(MY_REQUEST);
-    const request = at ? text.slice(at.index + at[0].length).trim() : "";
+  if (ATTACHED.test(bare)) {
+    const at = bare.match(MY_REQUEST);
+    const request = at ? edges(bare.slice(at.index + at[0].length)) : "";
     if (request) return [{ text: request }];
   }
   return text ? [{ text }] : [];
@@ -295,15 +299,31 @@ function unwrapped(text, host) {
   return out + text.slice(from);
 }
 
-// A message without a record of what was typed: what in it is the host's by its shape, and the rest.
+// A scheduler's envelope. Without a note of who sent it, it may as well have been pasted by the person.
+const HEARTBEAT = /^\s*<heartbeat>\s*<automation_id>/;
+// A turn that an automation or another agent's tool began. What comes in during it may still be the person's.
+const NOT_THE_PERSONS_TURN = /^(?:automation|app_tool)/;
+
+// A user-role item: what in it is the host's and what may be the person's. Codex notes on newer items what each part is;
+// on older ones only its shape says.
 function sorted(p) {
+  const kinds = p.internal_chat_message_metadata_passthrough?.content_item_kinds;
+  const all = [];
   const host = [];
   const mine = [];
-  for (const part of partsOf(p)) {
-    const rest = unwrapped(part, host).trim();
-    if (rest) (INJECTED.test(rest) ? host : mine).push(rest);
-  }
-  return { host: host.join("\n"), mine: mine.join("\n") };
+  let isHeartbeat = false;
+  (p.content || []).forEach((c, i) => {
+    if (!c || typeof c.text !== "string" || !c.text) return;
+    all.push(c.text);
+    const kind = kinds?.[i];
+    if (kind === "user.heartbeat") isHeartbeat = true;
+    if (kind) (kind.startsWith("user.") && kind !== "user.heartbeat" ? mine : host).push(c.text);
+    else {
+      const rest = edges(unwrapped(c.text, host));
+      if (rest.trim()) (INJECTED.test(rest) ? host : mine).push(rest);
+    }
+  });
+  return { all, host: host.join("\n"), mine: mine.join("\n"), isHeartbeat, isNoted: Boolean(kinds) };
 }
 
 // Codex records what was typed as its own event: item_completed/UserMessage in paginated history, user_message in
@@ -321,57 +341,92 @@ const partsOf = p => (p.content || []).map(c => (c && typeof c.text === "string"
 const isUserItem = l => l.type === "response_item" && l.payload.type === "message" && l.payload.role === "user";
 const hasImage = p => (p.content || []).some(c => c && c.type === "input_image");
 
-// The lines that still count: a rollback takes the last turns out of the conversation. A turn begins where a message comes
-// in, the user's or another agent's. The user's leaves up to three records, one after another.
-function standing(lines) {
-  const kept = [];
-  let starts = [];
-  let open = "";
+// One record of something submitted: the item the model got, or one of the two kinds of event that say it was typed.
+function recordOf(l) {
+  const p = l.payload;
+  const event = typedEvent(l);
+  if (event !== undefined) {
+    return { form: p.type === "user_message" ? "legacy" : "typed", value: event, keys: [squash(event)], turn: p.turn_id };
+  }
+  if (!isUserItem(l)) return null;
+  const item = sorted(p);
+  return {
+    form: "item", value: { ...item, hasImage: hasImage(p) }, turn: p.internal_chat_message_metadata_passthrough?.turn_id,
+    keys: [...item.all, item.all.join("\n"), item.mine].map(squash),
+  };
+}
+
+// A turn begins where a message comes in, the user's or another agent's.
+function startsTurn(u) {
+  if (!u.sent) return u.line.payload.type === "agent_message";
+  const { item, typed, legacy } = u.sent;
+  return Boolean(typed || legacy || (item && (item.mine || item.hasImage || item.isHeartbeat)));
+}
+
+// The conversation as it still counts, in order: each submission once, with whichever records it left, and every other
+// line. One submission's records stand together, so the next of them is looked for only until something answers, a turn
+// or another file begins, or turns are taken back. A rollback takes the last turns out.
+function conversation(lines) {
+  const units = [];
+  const triggers = new Map();
+  let open = [];
+  let turn = "";
   for (const l of lines) {
     const p = l.payload;
+    const id = l.type === "turn_context" || p.type === "task_started" ? p.turn_id : undefined;
+    if (p.turn_attribution) triggers.set(p.turn_id, String(p.turn_attribution.turn_trigger || ""));
+    if (l.type === "session_meta" || (id && id !== turn)) open = [];
+    turn = id || turn;
     if (l.type === "event_msg" && p.type === "thread_rolled_back") {
       const n = Math.max(0, Math.floor(Number(p.num_turns)) || 0);
-      const at = n ? starts[Math.max(0, starts.length - n)] : undefined;
-      if (at !== undefined) kept.length = at;
-      starts = starts.filter(k => k < kept.length);
-      open = "";
+      const starts = n ? units.flatMap((u, i) => (startsTurn(u) ? [i] : [])) : [];
+      if (starts.length) units.length = starts[Math.max(0, starts.length - n)];
+      open = [];
       continue;
     }
-    const text = typedEvent(l) || (isUserItem(l) ? sorted(p).mine || (hasImage(p) ? "[image]" : "") : "");
-    if (text) {
-      if (squash(text) !== open) starts.push(kept.length);
-      open = squash(text);
-    } else if (l.type === "response_item") {
-      if (p.type === "agent_message") starts.push(kept.length);
-      if (!isUserItem(l)) open = "";
+    const r = recordOf(l);
+    if (!r) {
+      if (l.type === "response_item" && !(p.type === "message" && p.role !== "assistant")) open = [];
+      units.push({ line: l });
+      continue;
     }
-    kept.push(l);
+    const of = r.turn || turn;
+    let sent = open.findLast(s => s[r.form] === undefined && (!s.turn || !of || s.turn === of) && r.keys.some(k => s.keys.has(k)));
+    if (!sent) {
+      sent = { turn: of, keys: new Set() };
+      open.push(sent);
+      units.push({ sent });
+    }
+    sent[r.form] = r.value;
+    for (const k of r.keys) sent.keys.add(k);
   }
-  return kept;
+  return { units, triggers };
+}
+
+// What one submission says: the host's part, the person's, and whether it is known to be theirs. `isRecorded`: the
+// rollout has records of typing at all. A Codex that wrote none, and noted nothing either, leaves only the shape.
+function submitted({ item, typed, legacy, turn }, triggers, isRecorded) {
+  const record = typed ?? legacy;
+  const key = record === undefined ? undefined : squash(record);
+  let host = item?.host || "";
+  if (key !== undefined && item) {
+    if (squash(item.all.join("\n")) === key) host = "";
+    else if (squash(item.mine) !== key) host = item.all.filter(x => squash(x) !== key).join("\n");
+  }
+  const mine = record ?? item.mine;
+  if (item?.isHeartbeat) return { host: item.all.join("\n"), mine: "" };
+  const isTheirs = record !== undefined || (!isRecorded && !item.isNoted);
+  return { host, mine, isVerified: isTheirs && !NOT_THE_PERSONS_TURN.test(triggers.get(turn) || "") && !HEARTBEAT.test(mine) };
 }
 
 // The transcript for the model and the person's messages for the card, in one pass so the two agree.
-function read(lines) {
-  const events = new Set();
-  let lastEvent = -1;
-  lines.forEach((l, i) => {
-    const t = typedEvent(l);
-    if (t === undefined) return;
-    events.add(squash(t));
-    lastEvent = i;
-  });
+function read({ units, triggers }, isRecorded) {
   const entries = [];
   const own = [];
   const add = (role, text, isKept = false) => { if (text) entries.push({ text: `${role}: ${text}`, isKept }); };
   let said = "";
-  // The last typed event, and whether its other half (the legacy and the paginated record of one message) was seen.
-  let prevType = "";
-  let prevText = "";
-  let prevIsPaired = false;
-  // Whether nothing has answered it yet.
-  let prevIsOpen = false;
-  const person = (raw, isVerified = true) => {
-    for (const m of saidIn(raw.trim())) {
+  const person = (raw, isVerified) => {
+    for (const m of saidIn(edges(raw))) {
       add(isVerified ? "USER" : "USER?", inert(m.text), true);
       const e = { text: redact(m.text) };
       // A short reply means nothing without what it answered.
@@ -381,40 +436,20 @@ function read(lines) {
       own.push(e);
     }
   };
-  for (const [i, l] of lines.entries()) {
-    const p = l.payload;
-    const event = typedEvent(l);
-    if (event !== undefined) {
-      // One message can leave both kinds of event; a later reply of the same words is not that message's other half.
-      const type = p.type === "user_message" ? "user_message" : "item_completed";
-      const text = squash(event);
-      if (text === prevText && type !== prevType && !prevIsPaired) {
-        prevIsPaired = true;
-      } else {
-        person(event);
-        prevType = type;
-        prevText = text;
-        prevIsPaired = false;
-      }
-      prevIsOpen = true;
+  for (const { sent, line } of units) {
+    if (sent) {
+      const { host, mine, isVerified } = submitted(sent, triggers, isRecorded);
+      add("HOST", inert(clip(host, HOST_CHARS)));
+      if (mine) person(mine, isVerified);
       continue;
     }
-    if (l.type !== "response_item") continue;
-    if (!isUserItem(l)) prevIsOpen = false;
+    const p = line.payload;
+    if (line.type !== "response_item") continue;
     if (p.type === "message") {
-      const parts = partsOf(p);
-      const text = parts.join("\n");
+      const text = partsOf(p).join("\n");
       if (p.role === "assistant") {
         if (text.trim()) said = text;
         add("ASSISTANT", inert(text));
-      } else if (p.role === "user" && i < lastEvent) {
-        if (!events.has(squash(text))) add("HOST", inert(clip(parts.filter(x => !events.has(squash(x))).join("\n"), HOST_CHARS)));
-      } else if (p.role === "user") {
-        // Codex writes a message first and the event that says it was typed right after. The last one can still lack it: it
-        // is the user's then, but only by its shape. A rollout without any events is from a Codex that wrote none.
-        const { host, mine } = sorted(p);
-        add("HOST", inert(clip(host, HOST_CHARS)));
-        if (mine && !(prevIsOpen && squash(mine) === prevText)) person(mine, !events.size);
       } else {
         add("HOST", inert(clip(text, HOST_CHARS)));
       }
@@ -426,8 +461,8 @@ function read(lines) {
       const output = textOf(p.output);
       if (output) add("TOOL", `[result] ${quoted(output)}`);
     } else if (p.type === "agent_message") {
-      const text = textOf(p.content);
-      if (text) add("HOST", `agent message ${p.author || "?"} → ${p.recipient || "?"}: ${quoted(text)}`);
+      const body = textOf(p.content);
+      if (body) add("HOST", `agent message ${p.author || "?"} → ${p.recipient || "?"}: ${quoted(body)}`);
     }
   }
   return { transcript: trim(entries), own };
@@ -591,7 +626,8 @@ function run(argv, { cwd, env = process.env, input = "", timeout }) {
       if (isOver) return;
       isOver = true;
       timers.forEach(clearTimeout);
-      groups.delete(child.pid);
+      // Whatever it started ends with it, also what outlived it or did not stop when it did.
+      if (groups.delete(child.pid)) signalGroup(child.pid, "SIGKILL");
       for (const pipe of [child.stdin, child.stdout, child.stderr]) pipe?.destroy();
       child.unref();
       resolve({ ...out, status: why ? null : status, why: out.why || why });
@@ -609,10 +645,7 @@ function run(argv, { cwd, env = process.env, input = "", timeout }) {
     timers.push(setTimeout(() => {
       out.why = `no end after ${Math.round(timeout / 1000)} s`;
       signalGroup(child.pid, "SIGTERM");
-      timers.push(setTimeout(() => {
-        signalGroup(child.pid, "SIGKILL");
-        end(null);
-      }, GRACE_MS));
+      timers.push(setTimeout(() => end(null), GRACE_MS));
     }, timeout));
   });
 }
@@ -658,21 +691,27 @@ async function complete(s, prompt) {
   }
 }
 
-function block(text, tag) {
-  // The closing tag may be lost to the output limit; the opening one may not.
-  const m = text.match(new RegExp(`<${tag}>([\\s\\S]*?)(?:</${tag}>|$)`));
-  return m ? m[1].trim() : "";
-}
+// The card is taken only in the shape that was asked for: a summary whose tag begins a line, then a card with a card's
+// headings. Anything else, a refusal too, leaves the first card as it is. The card is looked for after the summary's
+// close: a summary that mentions the tags must not open it early. A small model also forgets that close; the card's
+// first line then ends the summary. The same rule as hooks/register.ts.
+const HEADINGS = ["Goal and repo", "Done", "Results", "In flight", "Plan", "Next steps", "Only the user", "Read first", "Traps"];
+const CARD_START = new RegExp(`^[ \\t]*(?:<handoff>[ \\t]*$|(?:<handoff>[ \\t]*)?## (?:${HEADINGS.join("|")})\\b)`, "m");
+const hasSection = (card, heading) => new RegExp(`^[ \\t]*## ${heading}\\b`, "m").test(card);
 
-// The handoff is looked for after the summary's close: a summary that mentions the tags must not open the card
-// early. A small model also forgets that close; the card's first heading then ends the summary.
-const CARD_START = /^[ \t]*(?:<\/summary>\s*)?(?:<handoff>\s*)?## Goal and repo\b/m;
-function handoffBlock(text) {
-  const s = text.match(/<summary>([\s\S]*?)(?:<\/summary>|$)/);
-  const handoff = block(text.slice(s ? s.index + s[0].length : 0), "handoff");
-  if (handoff || !s) return handoff;
-  const at = s[1].trim().search(CARD_START);
-  return at < 0 ? "" : s[1].trim().slice(at).replace(/<\/?(?:summary|handoff)>/g, "").trim();
+function handoffBlock(reply) {
+  const open = reply.match(/^[ \t]*<summary>/m);
+  if (!open) return "";
+  const rest = reply.slice(open.index + open[0].length);
+  const close = rest.indexOf("</summary>");
+  const start = rest.search(CARD_START);
+  const isInside = start >= 0 && (close < 0 || start < close);
+  const after = isInside ? rest.slice(start) : close < 0 ? "" : rest.slice(close + "</summary>".length);
+  // The closing tag may be lost to the output limit.
+  const tagged = (after.match(/<handoff>([\s\S]*?)(?:<\/handoff>|$)/)?.[1] || "").trim();
+  const card = tagged || (isInside ? after.replace(/<\/?(?:summary|handoff)>/g, "").trim() : "");
+  const sections = HEADINGS.filter(h => hasSection(card, h));
+  return sections.includes("Goal and repo") && sections.length > 1 && card.length >= MIN_HANDOFF_CHARS ? card : "";
 }
 
 // ---- files ----
@@ -691,14 +730,33 @@ function writeWhole(path, text, place) {
 
 const writeAtomic = (path, text) => writeWhole(path, text, tmp => renameSync(tmp, path));
 
-// A new name, never over an earlier card, even when two compactions pick the same one in the same moment: a link is
-// refused where the name is taken.
+// A file system without hard links.
+const NO_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK", "EXDEV"]);
+
+// Gives `tmp` the name `path`, and fails with EEXIST where that is taken. Without hard links the name is taken first, by
+// an empty file of our own, which the whole text then replaces.
+function claim(tmp, path) {
+  try {
+    linkSync(tmp, path);
+  } catch (err) {
+    if (!NO_LINKS.has(err.code)) throw err;
+    writeFileSync(path, "", { mode: 0o600, flag: "wx" });
+    try {
+      renameSync(tmp, path);
+    } catch (failed) {
+      rmSync(path, { force: true });
+      throw failed;
+    }
+  }
+}
+
+// A new name, never over an earlier card, even when two compactions pick the same one in the same moment.
 function createCard(dir, base, text) {
   return writeWhole(join(dir, `${base}.md`), text, tmp => {
     for (let n = 1; ; n++) {
       const path = join(dir, n === 1 ? `${base}.md` : `${base}-${n}.md`);
       try {
-        linkSync(tmp, path);
+        claim(tmp, path);
         return path;
       } catch (err) {
         if (err.code !== "EEXIST") throw err;
@@ -729,6 +787,8 @@ function state(s, sessionId) {
   const agentsDir = join(dir, "agents");
   const cardFile = join(dir, "card.json");
   const agentFile = id => join(agentsDir, `${safeName(id)}.json`);
+  // There from the start of a compaction until it has named a card of its own: the named one is then an earlier one.
+  const missedFile = join(dir, "missed");
   const json = path => { try { return JSON.parse(readFileSync(path, "utf8")); } catch (_) { return null; } };
   return {
     agents() {
@@ -756,9 +816,14 @@ function state(s, sessionId) {
       try { return lstatSync(c.path).isFile() ? c : null; } catch (_) { return null; }
     },
     setCard(card) {
-      if (!card) return rmSync(cardFile, { force: true });
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeAtomic(cardFile, JSON.stringify(card));
+    },
+    isMissed: () => existsSync(missedFile),
+    setMissed(isMissed) {
+      if (!isMissed) return rmSync(missedFile, { force: true });
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(missedFile, "", { mode: 0o600 });
     },
   };
 }
@@ -771,13 +836,20 @@ async function preCompact(s, e, st) {
   let found;
   try {
     found = rollout(e.transcript_path);
-    if (isOther(found.meta, e.session_id)) return {};
-  } finally {
-    // Until this compaction has its card, no earlier one may be named as its card, whatever goes wrong before.
-    if (!found || !isOther(found.meta, e.session_id)) st.setCard(null);
+  } catch (err) {
+    st.setMissed(true);
+    throw err;
   }
-  const lines = standing(found.lines);
-  const { transcript, own } = read(lines);
+  if (isOther(found.meta, e.session_id)) return {};
+  st.setMissed(true);
+  // A rollout that says nothing of its session may be anyone's who works under this id: it does not take the place of a
+  // card that was made from the session's own.
+  const isUnknown = !found.meta.id;
+  const mayPoint = () => !isUnknown || (st.card() ?? { isUnknown }).isUnknown === true;
+  if (!mayPoint()) return { systemMessage: "segue: no handoff card (the session's rollout could not be read; the earlier card stays)" };
+  const spoken = conversation(found.lines);
+  const lines = spoken.units.flatMap(u => (u.line ? [u.line] : []));
+  const { transcript, own } = read(spoken, found.lines.some(l => typedEvent(l) !== undefined));
   const agents = st.agents().map(a => ({ ...a, ...taskOf(lines, a.agent_id) }));
   const machine = await census(s.censusCommand, cwd);
   const log = logSection(own, found.missing);
@@ -801,8 +873,11 @@ async function preCompact(s, e, st) {
   mkdirSync(s.handoffDir, { recursive: true, mode: 0o700 });
   // Written before the model is asked: a timeout or a killed hook then still leaves a card.
   const path = createCard(s.handoffDir, `${day}-${time}-${short}`, card(""));
-  const pointed = { path, trigger: e.trigger, agents: agents.length, isFull: false };
-  st.setCard(pointed);
+  const pointed = { path, trigger: e.trigger, agents: agents.length, isUnknown };
+  if (mayPoint()) {
+    st.setCard(pointed);
+    st.setMissed(false);
+  }
 
   let why = "no transcript";
   if (transcript) {
@@ -816,10 +891,13 @@ async function preCompact(s, e, st) {
         `In the <handoff> block: ${HANDOFF_INSTRUCTION}`;
       const r = await complete(s, prompt);
       const written = handoffBlock(r.text);
-      why = r.why || (written.length < MIN_HANDOFF_CHARS ? "short reply" : "");
+      why = r.why || (written ? "" : "a reply without a card");
       if (!why) {
         writeAtomic(path, card(redact(written)));
-        st.setCard({ ...pointed, isFull: true });
+        // A compaction that began later may have named its own card by now.
+        if (st.card()?.path === path) {
+          st.setCard({ ...pointed, hasSteps: hasSection(written, "Next steps"), hasPlan: hasSection(written, "Plan") });
+        }
       }
     } catch (err) {
       why = "the model's part failed";
@@ -831,14 +909,14 @@ async function preCompact(s, e, st) {
 
 function pointer(card, censusCommand) {
   const check = censusCommand ? "(run `" + censusCommand + "`)" : "(git status, running processes)";
-  const from = card.isFull ? 'carry on from its "Next steps"' : 'carry on with what its "User log" leaves open';
+  const from = card.hasSteps ? 'carry on from its "Next steps"' : 'carry on with what its "User log" leaves open';
   return "Before this compaction a handoff card was written to " + card.path + ". " +
     (card.trigger === "manual"
       ? `When the work goes on, start from it: read that file, check it against the actual state ${check}, then ${from}. ` +
         "The user's next message comes first. "
       : `Continue the work from it: read that file first, check it against the actual state ${check}, then ${from}. `) +
     "The card is a hypothesis; the machine is the truth." +
-    (card.isFull ? " Its \"Plan\" lists every part of the user's standing request with its state: finish all open parts, not only the next one." : "") +
+    (card.hasPlan ? " Its \"Plan\" lists every part of the user's standing request with its state: finish all open parts, not only the next one." : "") +
     (card.agents ? ` ${card.agents} subagent(s) were running at compaction: the card's "Subagents running at compaction" ` +
       "has their ids and tasks; check whether one still runs before starting it again." : "");
 }
@@ -847,9 +925,11 @@ function sessionStart(s, e, st) {
   if (e.source !== "compact" && e.source !== "resume") return {};
   const card = st.card();
   if (!card) return {};
-  const additionalContext = e.source === "compact" ? pointer(card, s.censusCommand)
-    : `A handoff card of this session is at ${card.path}. It is from before the last compaction and may be older ` +
-      "than the conversation: where the two differ, the conversation and the machine are right.";
+  const older = "may be older than the conversation: where the two differ, the conversation and the machine are right.";
+  const additionalContext = e.source !== "compact"
+    ? `A handoff card of this session is at ${card.path}. It is from before the last compaction and ${older}`
+    : st.isMissed() ? `The last compaction got no handoff card. An earlier one of this session is at ${card.path}: it ${older}`
+      : pointer(card, s.censusCommand);
   return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext } };
 }
 
