@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -39,8 +40,15 @@ class WorkflowRuns(unittest.TestCase):
 
     def test_a_running_run_is_reported_as_running(self):
         out = self.run_hook()
-        self.assertIn(f"- {RUN} · running: journal 0m ago", out)
+        self.assertRegex(out, rf"- {RUN} · running: journal \d+m ago")
         self.assertIn("do not relaunch it", out)
+
+    def test_a_run_whose_journal_is_idle_for_long_is_to_be_checked(self):
+        old = time.time() - 45 * 60
+        os.utime(self.run_dir / "journal.jsonl", (old, old))
+        out = self.run_hook()
+        self.assertRegex(out, rf"- {RUN} · stale, check: no terminal record and the journal idle 4\dm")
+        self.assertNotIn("· running:", out)
 
     def test_an_ended_run_is_reported_with_its_status(self):
         self.terminal.write_text(json.dumps({"status": "completed", "taskId": "w123"}))
