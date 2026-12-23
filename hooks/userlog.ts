@@ -27,7 +27,7 @@ type Reading = { sum: string; text: string; rest: string };
 
 /**
  * Something in the transcript that can be the person's: a message in the user's role, or the answers given in a
- * question dialog. `text` is the person's part of it, empty for the host's.
+ * question dialog. `text` is the person's part of it, empty for the host's; `to` is what the answers in a dialog answer.
  */
 type Item = { at: number; id: string; readings: Reading[]; text: string; to: string; isDialog?: true; isKnown?: boolean; isTaken?: true };
 
@@ -72,8 +72,11 @@ const FLOOR_CHARS = 120;
 // Room for the marker line in the middle of a cut message, and for what the line above it says of the cut.
 const MARKER_CHARS = 30;
 const CUT_NOTE_CHARS = 64;
+// The newest notices are kept as they came, those before them with their last words: "completed (exit code 0)".
 const NOTICE_CHARS = 200;
-const NOTICES_KEPT = 20;
+const NOTICES_WHOLE = 20;
+const OLD_NOTICE_CHARS = 40;
+const NOTICES_KEPT = 120;
 const TASK_CHARS = 200;
 const TASKS_KEPT = 60;
 // Somebody else's rows are kept by name, to tell them from the person's. With more of them than this, a row that the
@@ -82,8 +85,10 @@ export const OTHERS_KEPT = 600;
 // A reply this short ("yes", "the second one") means nothing without what it answered.
 const SHORT_REPLY_WORDS = 6;
 const ANSWERED_CHARS = 200;
+const SAID_CHARS = 4000;
 const DIALOG = "a question dialog";
 const LEFT_DIALOG = "a question dialog that they left without submitting it";
+const isDialog = (e: Entry): boolean => e.to === DIALOG || e.to === LEFT_DIALOG;
 // The engine's words around the answers in a question dialog, as 2.1.287 to 2.1.355 have them. The groups are the person's part.
 // One that nobody answered in time, or that a chat message closed, can have choices that were never submitted.
 const DIALOG_FORMS: readonly [form: RegExp, to: string][] = [
@@ -99,6 +104,8 @@ const DIALOG_FORMS: readonly [form: RegExp, to: string][] = [
 export const SUMMARY_PREFIX = "This session is being continued from a previous conversation that ran out of context.";
 export const POINTER_PREFIX = "Before this compaction a handoff card was written to ";
 export const LOG_PREFIX = "The user's own messages in this session, verbatim, oldest first.";
+// segue's own pointer: what follows the path there is not what a person says of a card.
+const POINTER = new RegExp(`^${POINTER_PREFIX}.+?\\.md\\. (?:When the work goes on|Continue the work)`);
 // How versions up to 0.12 put the user's last request back after a compaction.
 const OLD_REISSUE = /^The user's standing request, verbatim as sent before the compaction\.[^\n]*\n\n/;
 
@@ -145,9 +152,8 @@ export function endOf(s: string, n: number): string {
   return s.slice(isSecondHalf(s.charCodeAt(from)) ? from + 1 : from);
 }
 
-/** A name for a text, the same wherever only its spaces differ. */
-export function idOf(text: string): string {
-  const s = squash(text);
+/** A name for a text, to the letter. */
+export function hashOf(s: string): string {
   let a = 0xdeadbeef;
   let b = 0x41c6ce57;
   for (let i = 0; i < s.length; i++) {
@@ -160,16 +166,20 @@ export function idOf(text: string): string {
   return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
 }
 
-/** The end of the agent's message that a short reply answers: on one line, and free of the quote that closes it. */
-export const answered = (said: string): string => endOf(squash(said), ANSWERED_CHARS).replace(/"/g, "'");
+/** A name for a text, the same wherever only its spaces differ. */
+export const idOf = (text: string): string => hashOf(squash(text));
 
-/** The text of the agent's last message that has any. */
-export function lastSaid(messages: readonly Message[]): string {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m?.role === "assistant" && m.text?.trim()) return m.text;
-  }
-  return "";
+/**
+ * The end of the agent's message that a short reply answers: on one line, and free of the quote that closes it. What it is
+ * cut from is `endSaid`, masked: half a secret would not be known as one.
+ */
+export const answered = (said: string): string => endOf(squash(said), ANSWERED_CHARS).replace(/"/g, "'");
+export const endSaid = (m: Message | undefined): string => endOf(m?.text || "", SAID_CHARS);
+
+/** The agent's last message that has any text, and what came after it. */
+export function sinceSaid<M extends Message>(messages: readonly M[]): readonly M[] {
+  const at = messages.findLastIndex(m => m.role === "assistant" && m.text?.trim());
+  return at < 0 ? [] : messages.slice(at);
 }
 
 // The host's blocks in a text, from their opening tag to their closing one, as [from, to]. A tag that is not closed after
@@ -220,12 +230,16 @@ export function split(raw: string): { words: string; host: string } {
 }
 
 /** Whether a message is what a compaction left: its summary, its pointer or its log. */
-export const isOurs = (text: string | undefined): boolean =>
-  [SUMMARY_PREFIX, POINTER_PREFIX, LOG_PREFIX].some(p => (text || "").trimStart().startsWith(p));
+export const isOurs = (text: string | undefined): boolean => {
+  const s = (text || "").trimStart();
+  return s.startsWith(SUMMARY_PREFIX) || s.startsWith(LOG_PREFIX) || POINTER.test(s);
+};
 
 /** The person's part of a message in the transcript; empty when it is the host's, or an earlier compaction's. */
 export function clean(raw: string): string {
-  let text = split(raw).words;
+  const { words, host } = split(raw);
+  // A command is what the person typed, but without anything behind its name it says nothing.
+  let text = words || (tagged(host, "command-args") && commandIn(host));
   while (OLD_REISSUE.test(text)) text = edges(text.replace(OLD_REISSUE, ""));
   return isOurs(text) || HOST_TEXT.test(text) ? "" : text;
 }
@@ -331,10 +345,14 @@ export const withOthers = (names: readonly string[]): Change => log => {
   return added.length && log.others.length < OTHERS_KEPT ? { ...log, others: [...log.others, ...added].slice(0, OTHERS_KEPT) } : log;
 };
 
+// The end of a notice, behind the name of the task.
+const outcomeOf = (text: string): string => endOf(text.slice(text.lastIndexOf('"') + 1).trim() || text, OLD_NOTICE_CHARS);
+
 /** The record with more task notifications. */
 export const withNotices = (notices: readonly Notice[]): Change => log => {
-  const added = notices.filter(n => !log.notices.some(m => m.id === n.id && m.text === n.text));
-  return added.length ? { ...log, notices: [...log.notices, ...added].slice(-NOTICES_KEPT) } : log;
+  const added = notices.filter(n => !log.notices.some(m => m.id === n.id && n.text.endsWith(m.text)));
+  const all = [...log.notices, ...added].slice(-NOTICES_KEPT);
+  return added.length ? { ...log, notices: all.map((n, i) => (i < all.length - NOTICES_WHOLE ? { ...n, text: outcomeOf(n.text) } : n)) } : log;
 };
 
 // Whether the transcript has had the message since the last compaction. It is gone from there only by a rewind.
@@ -409,16 +427,33 @@ export const withFile = (file: Log["files"][number], filed: readonly Entry[]): C
   return { ...log, files: [...log.files, file], own: log.own.map(e => (ids.has(e.id) ? { ...e, isFiled: true } : e)) };
 };
 
-/** The record with what its files have: the messages in them whole, and those that it had no room for behind the first. */
-export function refilled(log: Log, filed: readonly Entry[]): Log {
-  const whole = new Map(filed.map(e => [e.id, e]));
-  const own = log.own.map((e): Entry => {
-    const f = whole.get(e.id);
-    return f ? { ...uncut(e), text: f.text, ...(f.tail === undefined ? {} : { tail: f.tail, size: f.size || 0 }), ...(f.isMasked ? { isMasked: true } : {}) } : e;
-  });
+/** A file of messages: them, and the record that they are from, by its round and the names of all its messages in order. */
+export type Filed = { round: number; order: readonly string[]; own: readonly Entry[] };
+
+/** The record with what a file of it has: the messages there whole, and those that it had no room for at their old places. */
+export function refilled(log: Log, { round, order, own: filed }: Filed): Log {
+  // The rows of the transcript have had other names since a compaction.
+  const whole = new Map(filed.map(e => [e.id, round === log.round ? e : placeless(e)]));
   const had = new Set(log.own.map(e => e.id));
-  const back = filed.filter(e => !had.has(e.id)).map((e): Entry => ({ ...e, isFiled: true }));
-  return { ...log, own: [...own.slice(0, 1), ...back, ...own.slice(1)], gone: Math.max(0, log.gone - back.length), lost: Math.max(0, log.lost - back.length) };
+  // Those that the record lacks, by the last one before them that it has.
+  const behind = new Map<string, Entry[]>([["", []]]);
+  let last = "";
+  let back = 0;
+  for (const id of order) {
+    const e = whole.get(id);
+    if (had.has(id)) {
+      last = id;
+      behind.set(id, []);
+    } else if (e) {
+      behind.get(last)!.push({ ...e, isFiled: true });
+      back += 1;
+    }
+  }
+  const own = log.own.flatMap((e): Entry[] => {
+    const f = whole.get(e.id);
+    return [f ? retold(e, f) : e, ...(behind.get(e.id) || [])];
+  });
+  return { ...log, own: [...behind.get("")!, ...own], gone: Math.max(0, log.gone - back), lost: Math.max(0, log.lost - back) };
 }
 
 /** The person at one place of the transcript: their words there, what the host put around them, and which message it is. */
@@ -438,6 +473,8 @@ export type Joined = {
   unseen: number[];
   /** The places of the transcript with a message that the record knows to be somebody else's. */
   hosts: Set<number>;
+  /** The rows of somebody else's messages that the transcript lacks: they can come behind the compaction. */
+  awaited: string[];
 };
 
 // The log that an earlier compaction left in the conversation: its place, where the messages behind it begin, and
@@ -448,11 +485,18 @@ function logIn(log: Log, messages: readonly Message[]): { at: number; base: numb
   let at = log.log ? messages.findIndex(m => isLog(m) && idOf(m.text || "") === log.log) : -1;
   const isOwn = at >= 0;
   if (!isOwn) {
-    const known = new Set(log.own.filter(e => e.isShown).map(e => e.id));
-    const end = messages.findIndex((m, i) => m.role !== "user" || known.has(rowId(m.handle)) || (i > 0 && isLog(m)));
-    at = end > 0 && isLog(messages[end]!) && !known.has(rowId(messages[end]!.handle)) ? end : -1;
+    // What the record knows to be the person's or somebody else's is no log, whatever it reads like, and none stands behind it.
+    const known = new Set([...log.own.filter(e => e.isShown).map(e => e.id), ...log.others.map(name => name.replace(/^(?:\+|\d+(?==))/, ""))]);
+    const isKnown = (m: Message) => known.has(rowId(m.handle)) || known.has(`=${idOf(m.text || "")}`);
+    const end = messages.findIndex(m => m.role !== "user" || isKnown(m) || isLog(m));
+    at = end > 0 && isLog(messages[end]!) && !isKnown(messages[end]!) ? end : -1;
   }
-  const isPointed = at >= 0 && (messages[at + 1]?.text || "").startsWith(POINTER_PREFIX);
+  // The pointer stands behind the log where the summary was the built-in one. A message that reads like it is the person's
+  // where the record has it, or where the log says that the conversation goes on with it.
+  const next = messages[at + 1];
+  const sum = idOf(next?.text || "");
+  const isSaid = (e: Entry) => e.id === rowId(next?.handle) || (Boolean(e.isUnplaced) && (e.given || e.sum) === sum);
+  const isPointed = at >= 0 && POINTER.test(next?.text || "") && !messages[at]!.text!.includes(` 0=${sum}`) && !log.own.some(isSaid);
   return { at, base: at + 1 + (isPointed ? 1 : 0), isOwn };
 }
 
@@ -460,11 +504,9 @@ function itemsIn(messages: readonly Message[], base: number): Item[] {
   const items: Item[] = [];
   // The answers in a question dialog were given where the result stands: a message can have come in while it was open.
   const results = new Map(messages.flatMap((m, at) => (m.toolResults || []).map(r => [r.tool_use_id, at] as const)));
-  let said = "";
   messages.forEach((m, at) => {
     if (at < base) return;
     if (m.role === "assistant") {
-      if (m.text?.trim()) said = m.text;
       for (const u of m.toolUses || []) {
         if (u.tool !== "AskUserQuestion" || u.isError) continue;
         const { text, to, isKnown } = dialogAnswers(u.text || "");
@@ -474,9 +516,7 @@ function itemsIn(messages: readonly Message[], base: number): Item[] {
       return;
     }
     const raw = edges(m.text || "");
-    if (!raw) return;
-    const text = clean(raw);
-    items.push({ at, id: rowId(m.handle), readings: readings(raw), text, to: said && text && isShortReply(text) ? answered(said) : "" });
+    if (raw) items.push({ at, id: rowId(m.handle), readings: readings(raw), text: clean(raw), to: "" });
   });
   return items.sort((a, b) => a.at - b.at);
 }
@@ -492,7 +532,10 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
   const { at: logAt, base, isOwn } = logIn(log, messages);
   const items = itemsIn(messages, base);
   const byId = new Map(items.filter(i => i.id).map(i => [i.id, i]));
-  const byPlace = new Map(items.filter(i => !i.isDialog).map(i => [i.at - base, i]));
+  const byPlace = new Map<number, Item[]>();
+  for (const item of items) byPlace.set(item.at - base, [...(byPlace.get(item.at - base) || []), item]);
+  const itemAt = (place: number | undefined, sum: string) =>
+    place === undefined ? undefined : byPlace.get(place)?.find(i => i.readings.some(r => r.sum === sum));
   const found = new Map<Entry, Item>();
   const hosts = new Set<number>();
   const claim = (e: Entry, item: Item | undefined): boolean => {
@@ -507,21 +550,21 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
     hosts.add(item.at);
   };
 
-  // By the row, by the place behind the log, and only then by the text: a host may give a row another name.
-  const isTextOf = (e: Entry, item: Item) => item.readings.some(r => r.sum === (e.given || e.sum));
-  for (const e of log.own) {
-    if (claim(e, byId.get(e.id)) || e.below === undefined) continue;
-    const item = byPlace.get(e.below);
-    if (item && isTextOf(e, item)) claim(e, item);
-  }
+  // By the row, by the place behind the log, and only then by the text: a host may give a row another name. The places that
+  // the record has are those behind its own log.
+  const isOther = logAt >= 0 && !isOwn;
+  for (const e of log.own) if (!claim(e, byId.get(e.id)) && !isOther) claim(e, itemAt(e.below, e.given || e.sum));
   // Somebody else's rows are taken out by name and by place before anything is looked for by its text: the person's "yes"
-  // is not found in a scheduled one.
+  // is not found in a scheduled one. One that is not there yet, for it came as the compaction began, is waited for once.
   const foreign: string[] = [];
-  for (const name of log.others) {
+  const awaited: string[] = [];
+  for (const known of log.others) {
+    const name = known.replace(/^\+/, "");
     const at = name.indexOf("=");
     const sum = name.slice(at + 1);
-    const item = at < 0 ? byId.get(name) : at > 0 ? byPlace.get(Number(name.slice(0, at))) : undefined;
-    if (at < 0 || item?.readings.some(r => r.sum === sum)) hide(item);
+    const item = at < 0 ? byId.get(name) : at > 0 && !isOther ? itemAt(Number(name.slice(0, at)), sum) : undefined;
+    if (at < 0 && !item && name === known) awaited.push(`+${name}`);
+    if (at < 0 || item) hide(item);
     else foreign.push(sum);
   }
   const free = new Map<string, Item[]>();
@@ -538,77 +581,130 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
     while (list[0]?.isTaken) list.shift();
     return list[0];
   };
-  for (const e of log.own) if ((isInTranscript(e) || e.isUnplaced) && !found.has(e)) claim(e, named(e.given || e.sum));
-  for (const sum of foreign) hide(named(sum));
-
-  let own: readonly Entry[] = log.own;
-  let gone = log.gone;
-  // How many of `own` are from before the last compaction, as far as that is known.
-  let old = logAt < 0 ? 0 : own.length;
-  if (logAt >= 0 && !isOwn) {
-    // Another log than the record's: a host before 2.1.333 lost the record with its process, or the conversation was
-    // compacted there since. What the log has comes before all that this process has seen in the transcript.
-    const carried = parse(messages[logAt]!.text || "");
-    const parsed = carried.flatMap(({ e, isBelow }) => {
-      // The line says which message behind the log it is. Where that is another one now, and several read alike, nobody
-      // can say which of them is the person's.
-      const there = e.below === undefined ? undefined : byPlace.get(e.below);
-      const isThere = there && !there.isTaken && isTextOf(e, there);
-      if (!isBelow) {
-        if (!isThere) return [e];
-        const entry: Entry = { ...e, id: there.id, isShown: true };
-        claim(entry, there);
-        return [entry];
-      }
-      const item = isThere ? there : named(e.sum);
-      const text = item?.readings.find(r => r.sum === e.sum)?.text;
-      if (!item || text === undefined) return [];
-      const isDoubtful = !isThere && (free.get(e.sum) || []).filter(i => !i.isTaken).length > 1;
-      const entry: Entry = { ...e, id: item.id, text, isShown: true, ...(item.to ? { to: item.to } : {}), ...(isDoubtful ? { unverified: true as const } : {}) };
-      claim(entry, item);
-      return [entry];
-    });
-    const first = own.findIndex(e => found.has(e));
-    const early = first < 0 ? own : own.slice(0, first);
-    // A record that has seen no compaction, and no row that is gone from the transcript, began after the log. On a host
-    // that gives no rows, a message of the record that the log has too says that it did not.
-    const isNew = !log.round && !early.some(e => isInTranscript(e) || (e.isUnplaced && parsed.some(p => p.sum === e.sum)));
-    const head = isNew ? parsed : merged(early, parsed);
-    // Its numbers count those that it left out.
-    const last = carried[carried.length - 1];
-    if (last) gone = Math.max(gone, last.n - head.length - (carried.length - parsed.length));
-    own = [...head, ...(isNew ? early : []), ...(first < 0 ? [] : own.slice(first))];
-    old = head.length;
-  }
-
-  if (log.others.length >= OTHERS_KEPT) for (const item of items) if (item.text && !item.isDialog) hide(item);
-  const unknown = items.filter(i => !i.isTaken && i.text);
 
   // Everything at its place in the transcript. A message without a row stands behind the one that was the last when it was
   // sent, and never before the message that the record has before it: a host can be behind with the rows it shows while a
   // turn runs. Where even that row is not known, it stands behind all that the transcript has from before the record began.
   const rows = new Map(messages.map((m, at) => [rowId(m.handle), at]));
   rows.delete("");
-  const placeOf = (e: Entry): number | undefined => {
+
+  let own: readonly Entry[] = log.own;
+  let gone = log.gone;
+  // How many of `own` are from before the last compaction, as far as that is known.
+  let old = logAt < 0 ? 0 : own.length;
+  // Those that the log in the conversation accounts for, and those that the record does not have.
+  const logged = new Set<Entry>();
+  const added = new Set<Entry>();
+  if (isOther) {
+    // Another log than the record's: a host before 2.1.333 lost the record with its process, the conversation was compacted
+    // there since, or the engine did not take the record of that compaction. Each can have messages that the other lacks.
+    // They are laid side by side, the log and what has come behind it on the one hand, the record on the other.
+    const reads = (i: Item, e: Entry) => i.readings.some(r => r.sum === (e.given || e.sum));
+    const owners = new Set(found.values());
+    const isOpen = (i: Item) => !i.isTaken || owners.has(i);
+    const carried = parse(messages[logAt]!.text || "");
+    // Of the messages that the log had no room for, all of them between its first and its second, it has the numbers: the
+    // record can have some of them.
+    const lines = carried.flatMap((p, k): Line[] => {
+      const item = itemAt(p.e.below, p.e.given || p.e.sum);
+      const left = k === 1 ? Math.min(log.own.length, p.n - carried[0]!.n - 1) : 0;
+      return [...Array.from({ length: left }, () => ({ item: undefined, isLeft: true as const })), { ...p, item: item && isOpen(item) ? item : undefined }];
+    });
+    const there = new Set(lines.map(l => l.item));
+    const behind = () => items.filter(i => !there.has(i) && isOpen(i));
+    // A record that has seen no compaction, and no row that is gone from the transcript, began after the log, or while it
+    // was written. A message from when there were fewer rows than that compaction left says that it did not, and so does one
+    // of which the record does not know the row.
+    const isBefore = (after: string) => (after.startsWith("#") ? Number(after.slice(1)) < base : !rows.has(after));
+    const first = log.own.findIndex(e => found.has(e));
+    const isOlder = log.round > 0 || lines.some(l => l.item && owners.has(l.item)) || (first < 0 ? log.own : log.own.slice(0, first)).some(e =>
+      isInTranscript(e) || (e.after && isBefore(e.after)) || e.isUnplaced);
+    // A line that leaves its message to the conversation says which one there it is, but for one that was still to come.
+    // Where that is another one now, and several read alike, nobody can say which of them is the person's.
+    for (const l of lines) {
+      if (l.item || !l.isBelow) continue;
+      const same = behind().filter(i => reads(i, l.e!));
+      l.item = same[0];
+      l.isDoubtful = same.length > 1;
+      there.add(l.item);
+    }
+    // What came while the log was written the record has all of, or nothing: such a message has the name that the record
+    // gives it. What was typed when the log was there already is not in it.
+    const late = lines.filter(l => l.isLate && l.item);
+    const isWitness = late.some(l => owners.has(l.item!));
+    const isSince = (e: Entry) => (rows.get(e.after || "") ?? -1) >= logAt;
+    // Those of a place are never apart, and all else is less than one of them; what only may be the same is less than any.
+    const pairs = aligned(log.own, [...lines, ...behind().map(item => ({ item }))], (e, { e: line, item, isLate, isLeft }) => {
+      const at = found.get(e);
+      if (at || (item && owners.has(item))) return at === item ? 1e6 : 0;
+      if (isLeft) return isOlder && !isSince(e) ? 1e-3 : 0;
+      const isSame = !line ? (isInTranscript(e) || e.isUnplaced) && reads(item!, e)
+        : line.sum === e.sum && (isLate ? isWitness || !isSince(e) : isOlder && !isSince(e));
+      // Of those that read alike it is rather one of the log than one behind it, and the one that answers the same.
+      return isSame ? 1 + Math.max(e.text.length, line?.text.length || 0) + (line && line.to === e.to ? 0.5 : 0) : 0;
+    });
+    for (const [e, l] of pairs) {
+      if (!e || !l?.item) continue;
+      l.item.isTaken = true;
+      found.set(e, l.item);
+    }
+    const out: Entry[] = [];
+    let extra = 0;
+    let filled = 0;
+    for (const [e, l] of pairs) {
+      const line = l?.e;
+      if (e) {
+        // The record can have had to cut what the log has more of.
+        const isFuller = line?.text && (e.isGone || (e.tail !== undefined && body(line).length > body(e).length));
+        const it = isFuller ? retold(e, line) : e;
+        if (found.has(e)) found.set(it, found.get(e)!);
+        else if (!line) extra += 1;
+        if (line && !l.isBelow) logged.add(it);
+        out.push(it);
+      } else if (line && !(l.item && owners.has(l.item)) && (l.item || !l.isBelow)) {
+        const text = l.item?.readings.find(r => r.sum === line.sum)?.text;
+        const it: Entry = !l.item ? line : {
+          ...(l.isBelow && text !== undefined ? { ...uncut(line), text } : line), id: l.item.id, isShown: true, ...(l.isDoubtful ? { unverified: true as const } : {}),
+        };
+        claim(it, l.item);
+        logged.add(it);
+        added.add(it);
+        out.push(it);
+      }
+      if (line) [old, filled] = [out.length, extra];
+    }
+    own = out;
+    // Its numbers count those that it left out.
+    gone = Math.max(gone, (carried[carried.length - 1]?.n || 0) - carried.length - filled);
+  }
+  for (const e of own) if ((isInTranscript(e) || e.isUnplaced) && !found.has(e) && !logged.has(e)) claim(e, named(e.given || e.sum));
+  for (const sum of foreign) hide(named(sum));
+  const began = Math.min(...own.filter(e => !added.has(e)).map(e => found.get(e)?.at ?? Infinity));
+
+  if (log.others.length >= OTHERS_KEPT) for (const item of items) if (item.text && !item.isDialog) hide(item);
+  const unknown = items.filter(i => !i.isTaken && i.text);
+
+  const placeOf = (e: Entry, i: number): number | undefined => {
     const item = found.get(e);
     if (item || !e.after) return item?.at;
-    const at = e.after.startsWith("#") ? Number(e.after.slice(1)) - 1 : rows.get(e.after);
+    // How many there were before a compaction says nothing about what is there after it.
+    const isCount = e.after.startsWith("#");
+    const at = isCount && isOther && i < old ? undefined : isCount ? Number(e.after.slice(1)) - 1 : rows.get(e.after);
     return at !== undefined && at >= -1 && at < messages.length ? at + 0.5 : undefined;
   };
-  const first = Math.min(...own.slice(old).map(e => found.get(e)?.at ?? Infinity));
-  const lead = Math.max(-1, ...unknown.filter(i => i.at < first).map(i => i.at));
+  const lead = Math.max(-1, ...unknown.filter(i => i.at < began).map(i => i.at));
   let last = -1;
   const placed = own.map((e, i) => {
-    const at = placeOf(e);
+    const at = placeOf(e, i);
     if (at === undefined) last = i < old ? last : Math.max(last, lead);
     else last = found.has(e) ? at : Math.max(at, last);
     // How many rows there were says where, not that the row is still one of them.
-    return { e, at: last, isThere: at !== undefined && (found.has(e) || !e.after?.startsWith("#")) };
+    return { e, at: last, isPlaced: at !== undefined, isThere: at !== undefined && (found.has(e) || !e.after?.startsWith("#")) };
   }).sort((a, b) => a.at - b.at);
 
   // What a rewind took back, on a host that does not take it back in the record too. Such a message was in the transcript
-  // and is not, though what stood before it and what was said after it are, and nothing between those two can be the
-  // summary of a compaction. All that was said from it to the next message there went with it. In a conversation at rest
+  // and is not, nor in its log, though what stood before it and what was said after it are, and nothing between those two
+  // can be the summary of a compaction. All that was said from it to the next message there went with it. In a conversation at rest
   // nothing has to follow: a message that is not there is not on its way either. Something of the record has to be there,
   // be it no more than its log, or the host is one that gives the rows other names and other words.
   const withdrawn = new Set<Entry>();
@@ -618,14 +714,14 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
   let seen = 0;
   const closeAt = (at: number) => {
     for (; seen < items.length && items[seen]!.at < at; seen++) if (canBeSummary(items[seen]!)) isUnbroken = false;
-    const from = missing.findIndex(isInTranscript);
+    const from = missing.findIndex(e => isInTranscript(e));
     if (from >= 0 && isUnbroken) for (const m of missing.slice(from)) withdrawn.add(m);
     missing = [];
     isUnbroken = true;
   };
   for (const { e, at, isThere } of placed) {
     if (isThere) closeAt(at);
-    else missing.push(e);
+    else if (!logged.has(e)) missing.push(e);
   }
   if (isAtRest && (found.size || isOwn)) closeAt(Infinity);
 
@@ -633,8 +729,23 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
   // keeps masked.
   const told = new Map((isOwn ? parse(messages[logAt]!.text || "") : []).filter(p => !p.isBelow && !p.e.isMasked && p.e.tail === undefined).map(p => [p.e.sum, p.e.text]));
 
-  const out: Joined = { own: [], gone, lost: log.lost, speakers: new Map(), places: new Map(), unseen: [], hosts };
-  const put = (e: Entry, item?: Item) => {
+  // A short reply answers the agent's last words before it, unless the person has said something in between: "yes" is no
+  // answer any more to what "no, never" was the answer to. `said` has those words by place, `spoke` is where the person last did.
+  const said: number[] = [];
+  messages.forEach((m, at) => said.push(at >= base && m.role === "assistant" && m.text?.trim() ? at : said[at - 1] ?? -1));
+  let spoke = -1;
+  const asked = (e: Entry, at: number | undefined): Entry => {
+    const words = at === undefined || isDialog(e) ? -1 : said[Math.floor(at)] ?? -1;
+    if (words < 0) return e;
+    // The answers in a dialog stand where the agent asked, behind what it said there.
+    const { to, ...rest } = e;
+    if (words <= spoke) return rest;
+    const text = body(e);
+    return to || !text || !isShortReply(text) ? e : { ...rest, to: endSaid(messages[words]) };
+  };
+
+  const out: Joined = { own: [], gone, lost: log.lost, speakers: new Map(), places: new Map(), unseen: [], hosts, awaited };
+  const put = (e: Entry, at: number | undefined, item?: Item) => {
     const place = out.own.length;
     const known = whole.get(e.id) ?? (e.isMasked || e.tail !== undefined || e.isGone ? told.get(e.sum) : e.text);
     if (!item) {
@@ -644,7 +755,7 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
         return;
       }
       out.unseen.push(place);
-      out.own.push(known === undefined ? e : { ...uncut(e), text: known });
+      out.own.push(asked(known === undefined ? e : { ...uncut(e), text: known }, at));
       return;
     }
     // Of a prompt that was nothing but the host's blocks there are no words to find.
@@ -655,29 +766,40 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
     const isChanged = (e.given !== undefined && e.given !== e.sum) || !same;
     out.places.set(item.at, [...(out.places.get(item.at) || []), place]);
     // The text as it was typed, where that is known. A hook that changed no more than its spaces can have broken it: the
-    // log does not say of that one either that it follows verbatim.
-    const text = known ?? (!isChanged || e.isGone ? shown.text : undefined);
+    // log does not say of that one either that it follows verbatim. Where it was typed with a secret, the record has it
+    // with that masked, and with the spaces that it had.
+    const isAsTyped = e.given !== undefined && e.isMasked && e.tail === undefined;
+    const text = known ?? (e.isGone || !(isChanged || isAsTyped) ? shown.text : undefined);
     const isOther = isChanged || (text !== undefined && text !== shown.text);
     if (item.isDialog) out.unseen.push(place);
-    else out.speakers.set(item.at, { label: e.unverified || isChanged ? "USER?" : "USER", text: isChanged ? shown.text : text!, rest: shown.rest, place });
-    out.own.push({
+    else out.speakers.set(item.at, { label: e.unverified || isChanged ? "USER?" : "USER", text: isChanged || text === undefined ? shown.text : text, rest: shown.rest, place });
+    out.own.push(asked({
       ...(text === undefined ? e : { ...uncut(e), text }), ...(isOther ? { given: idOf(shown.text) } : {}), ...(!e.to && item.to ? { to: item.to } : {}),
-    });
+    }, at));
   };
   let next = 0;
   const putUnknown = (to: number) => {
     for (; next < unknown.length && unknown[next]!.at <= to; next++) {
       const item = unknown[next]!;
       const sum = idOf(item.text);
-      put({ id: item.id || `=${sum}`, sum, text: item.text, isShown: true, isUnsaved: true, ...(item.isKnown ? {} : { unverified: true as const }) }, item);
+      put({ id: item.id || `=${sum}`, sum, text: item.text, isShown: true, isUnsaved: true, ...(item.isKnown ? {} : { unverified: true as const }) }, item.at, item);
+      spoke = item.at;
     }
   };
-  for (const { e, at } of placed) {
+  for (const { e, at, isPlaced } of placed) {
     putUnknown(at);
-    if (!withdrawn.has(e)) put(e, found.get(e));
+    if (withdrawn.has(e)) continue;
+    put(e, isPlaced ? at : undefined, found.get(e));
+    spoke = Math.max(spoke, at);
   }
   putUnknown(Infinity);
   return out;
+}
+
+/** The entry without what says where it is: after a compaction the rows of the transcript have other names. */
+export function placeless(e: Entry): Entry {
+  const { isShown: _isShown, below: _below, after: _after, isUnplaced: _isUnplaced, isFiled: _isFiled, ...rest } = e;
+  return rest;
 }
 
 // The entry without what says that its text is not the whole of the message.
@@ -686,24 +808,38 @@ function uncut(e: Entry): Entry {
   return rest;
 }
 
-// Two accounts of the same messages as one, in order: the entries of a record, and those read back from a log.
-function merged(own: readonly Entry[], parsed: readonly Entry[]): Entry[] {
-  const places = new Map<string, number[]>();
-  parsed.forEach((e, i) => places.set(e.sum, [...(places.get(e.sum) || []), i]));
-  const out: Entry[] = [];
-  let next = 0;
-  for (const e of own) {
-    const at = places.get(e.sum)?.find(i => i >= next);
-    if (at === undefined) {
-      if (!e.isGone) out.push(e);
-      continue;
+// The entry with the text that another account of the same message has.
+function retold(e: Entry, { text, tail, size: whole = 0, card, isMasked }: Entry): Entry {
+  return { ...uncut(e), text, ...(tail === undefined ? {} : { tail, size: whole, ...(card ? { card } : {}) }), ...(isMasked ? { isMasked } : {}) };
+}
+
+// A line of a log, read back, and the message behind the log that it is; or a message there that the log does not know of;
+// or one that the log had no room for.
+type Line = { e?: Entry; item: Item | undefined; isBelow?: true; isLate?: true; isLeft?: true; isDoubtful?: boolean };
+
+// Two accounts of the same messages side by side, each in its own order: those are put together that are the most alike as
+// a whole, `likeness` of two being 0 where they cannot be the same. What only the log has goes before what only the record
+// has: the log is from before what was said since.
+function aligned(own: readonly Entry[], lines: readonly Line[], likeness: (e: Entry, l: Line) => number): [Entry | undefined, Line | undefined][] {
+  const width = lines.length;
+  // For what is left of both from each two on, which goes first: the message of the record, the line, or both as one.
+  const first = new Uint8Array(own.length * width);
+  let after = new Float64Array(width + 1);
+  for (let i = own.length - 1; i >= 0; i--) {
+    const best = new Float64Array(width + 1);
+    for (let j = width - 1; j >= 0; j--) {
+      const both = likeness(own[i]!, lines[j]!) + after[j + 1]!;
+      best[j] = Math.max(best[j + 1]!, after[j]!, both);
+      first[i * width + j] = best[j] === best[j + 1] ? 1 : best[j] === both ? 2 : 0;
     }
-    out.push(...parsed.slice(next, at));
-    const other = parsed[at]!;
-    out.push(e.isGone || (e.tail !== undefined && body(other).length > body(e).length) ? { ...other, id: e.id } : e);
-    next = at + 1;
+    after = best;
   }
-  return [...out, ...parsed.slice(next)];
+  const out: [Entry | undefined, Line | undefined][] = [];
+  for (let i = 0, j = 0; i < own.length || j < width;) {
+    const which = i === own.length ? 1 : j === width ? 0 : first[i * width + j];
+    out.push([which === 1 ? undefined : own[i++], which ? lines[j++] : undefined]);
+  }
+  return out;
 }
 
 /** What a compaction leaves for the record. */
@@ -714,11 +850,13 @@ export type Outcome = {
   lost: number;
   /** Which of `own`, by place, stays in the conversation as which message behind the log. */
   below: ReadonlyMap<number, number>;
-  /** The messages behind the log that are somebody else's, by place and text. */
+  /** The messages behind the log that are somebody else's, by place and text, and those that are still to come, by row. */
   others: readonly string[];
   /** The card it wrote, and which of the person's messages, by place, that has whole. */
   card: string;
   inCard: ReadonlySet<number>;
+  /** The files of messages that could not be read: what is in them is in no card. */
+  unread: Log["files"];
   tracker: Log["tracker"];
   applied: readonly string[];
   running: readonly Launch[];
@@ -743,7 +881,7 @@ export function confirmed(own: readonly Entry[], now: Log): Entry[] {
 export function caughtUp(now: Log, heard: Log, over?: { before: Log; after: Log }): Log {
   const isSame = over && now.round === over.before.round;
   const base = isSame ? { ...over.after, own: [...over.after.own, ...since(now, over.before, over.after.own)] } : now;
-  return heard.own.reduce((log, e) => withEntry(e)(log), withNotices(heard.notices)(withOthers(heard.others)(base)));
+  return { ...withNotices(heard.notices)(withOthers(heard.others)(base)), own: [...confirmed(base.own, heard), ...since(heard, base)] };
 }
 
 /**
@@ -752,12 +890,14 @@ export function caughtUp(now: Log, heard: Log, over?: { before: Log; after: Log 
  */
 export function carry(now: Log, before: Log, o: Outcome, log: string): Log {
   if (now.round !== before.round) return now;
-  const placeless = ({ isShown: _isShown, below: _below, after: _after, isUnplaced: _isUnplaced, isFiled: _isFiled, ...rest }: Entry): Entry => rest;
   const own = confirmed(o.own, now).map((e, i): Entry => {
     const at = o.below.get(i);
     const { isUnsaved, ...rest } = placeless(e);
     const isSaved = Boolean(o.card) && o.inCard.has(i);
-    return { ...rest, ...(at === undefined ? {} : { below: at }), ...(isSaved ? { card: o.card } : isUnsaved ? { isUnsaved } : {}) };
+    return {
+      ...rest, ...(at === undefined ? {} : { below: at }), ...(isSaved ? { card: o.card } : isUnsaved ? { isUnsaved } : {}),
+      ...(o.unread.length && e.isFiled && e.tail !== undefined ? { isFiled: true as const } : {}),
+    };
   });
   return {
     // One typed into the running turn meanwhile never gets a row: no row is looked for by its text.
@@ -767,7 +907,7 @@ export function carry(now: Log, before: Log, o: Outcome, log: string): Log {
     round: now.round + 1,
     gone: o.gone,
     lost: o.lost,
-    files: [],
+    files: [...o.unread],
     card: o.card || now.card,
     log: log && idOf(log),
     tracker: o.tracker.slice(0, TASKS_KEPT).map(t => ({ ...t, text: startOf(t.text, TASK_CHARS) })),
@@ -776,12 +916,27 @@ export function carry(now: Log, before: Log, o: Outcome, log: string): Log {
   };
 }
 
+/**
+ * The record without its last compaction, which was given up when it was written already: `before` is what that one
+ * changed, `after` what it made of it. The conversation stays as it was, and so does the record, but for what came in since.
+ */
+export function undone(now: Log, before: Log, after: Log): Log {
+  if (now.round !== after.round || after.round === before.round) return now;
+  return {
+    ...before,
+    own: [...confirmed(before.own, now), ...since(now, after, before.own)],
+    others: [...before.others, ...now.others.filter(n => !after.others.includes(n))].slice(0, OTHERS_KEPT),
+    notices: now.notices,
+    files: [...before.files, ...now.files.filter(f => !after.files.includes(f))],
+  };
+}
+
 const marker = (e: Entry) => `\n… [${(e.size || 0) - e.text.length - (e.tail || "").length} chars cut] …\n`;
 
 /** The message as it is shown, with a marker where its middle is cut. */
 export const body = (e: Entry): string => (e.tail === undefined ? e.text : e.text + marker(e) + e.tail);
 
-const PART = "a block that reads like the host's is left out: only the transcript has it";
+const PART = "a block that reads like the host's is left out";
 const CHANGED = "another hook changed it on its way";
 
 // The line above a message, and a line of a message that reads like one.
@@ -802,7 +957,7 @@ export function header(
   const notes = [
     e.unverified && "the host does not say who sent it",
     e.given !== undefined && CHANGED + (changed === undefined || !e.given ? "" : `: ${changed}=${e.given}`),
-    e.to && `answers: "${e.to}"`,
+    e.to && `answers: "${answered(e.to)}"`,
     e.isMasked && "a secret is masked",
     e.isPart && PART,
     e.tail !== undefined && `${e.size} chars, the middle is cut${e.card ? `, whole in ${e.card}` : ""}`,
@@ -953,10 +1108,10 @@ export function render(
 }
 
 /**
- * An entry of a log, its number, and whether the log only names it, for the message itself follows. `e.below` is which
- * message behind the log it is, also of one that reads otherwise there.
+ * An entry of a log, its number, and whether it is left to the message itself, which follows. `e.below` is which message
+ * behind the log it is, also of one that reads otherwise there. One that is late was sent while that compaction ran.
  */
-export type Parsed = { e: Entry; n: number; isBelow?: true };
+export type Parsed = { e: Entry; n: number; isBelow?: true; isLate?: true };
 
 /**
  * The entries of a log that an earlier compaction left in the conversation, their texts as they were said. Where the
@@ -967,9 +1122,14 @@ export function parse(message: string): Parsed[] {
   const out: Parsed[] = [];
   let open: { n: number; notes: string; lines: string[] } | undefined;
   const lines = message.split("\n");
+  const put = (n: number, notes: string, text: string, isNamed: boolean) => {
+    const own = notes.replace(ANSWERS, "");
+    out.push({
+      e: entryOf(n, notes, text), n, ...(isNamed || own.includes(LATE) ? { isBelow: true as const } : {}), ...(own.includes(SENT) ? { isLate: true as const } : {}),
+    });
+  };
   const close = () => {
-    const e = open && entryOf(open.n, open.notes, open.lines.join("\n").replace(/\n$/, ""));
-    if (e) out.push({ e, n: open!.n });
+    if (open) put(open.n, open.notes, open.lines.join("\n").replace(/\n$/, ""), false);
     open = undefined;
   };
   for (let k = 1; k < lines.length; k++) {
@@ -982,8 +1142,7 @@ export function parse(message: string): Parsed[] {
     const n = Number(m[1]);
     const notes = m[2] || "";
     if (m[3]) {
-      const e = entryOf(n, notes, "");
-      if (e) out.push({ e, n, isBelow: true });
+      put(n, notes, "", true);
       continue;
     }
     const count = Number(notes.replace(ANSWERS, "").match(/(?:^| · )(\d+) lines(?= · |$)/)?.[1] || 0);
@@ -997,11 +1156,10 @@ export function parse(message: string): Parsed[] {
 const ANSWERS = /(?:^| · )answers: "([^"]*)"/;
 
 // An entry from the notes above it and the text below. The agent's words are taken out of the notes first: the rest is
-// segue's own, and says what it says. One that also comes as a message is left to that.
-function entryOf(n: number, notes: string, text: string): Entry | undefined {
+// segue's own, and says what it says.
+function entryOf(n: number, notes: string, text: string): Entry {
   const to = notes.match(ANSWERS);
   const own = notes.replace(ANSWERS, "");
-  if (own.includes(LATE)) return undefined;
   const has = (note: string) => own.split(" · ").includes(note);
   const [, place, sum] = own.match(/(?:^| · )id (?:(\d+)=)?([0-9a-z]+)(?= · |$)/) || [];
   const e: Entry = { id: `#${n}`, sum: sum || idOf(text), text };

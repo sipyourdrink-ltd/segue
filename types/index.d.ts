@@ -70,7 +70,10 @@ export type SegueLog = {
   /** How many of the person's messages no longer fit here, and how many of those are in no card either. */
   gone: number;
   lost: number;
-  /** Files with the messages since the last compaction that did not fit here whole, each with a hash of what it says. */
+  /**
+   * Files with messages that did not fit here whole, each with a hash of what is in it to the letter. A compaction puts
+   * them into its card; a file that it could not read stays here for the next one.
+   */
   files: { path: string; sum: string }[];
   /** The last card written in this conversation. */
   card: string;
