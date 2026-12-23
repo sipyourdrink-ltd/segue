@@ -9,7 +9,7 @@
     {
       "name": "segue",
       "source": "./",
-      "description": "Compaction that continues without a break: a handoff card before /compact and auto-compact, the summary on Haiku, an instruction to carry on from the card; the same card under Codex CLI."
+      "description": "Compaction that continues without a break: a handoff card before /compact and auto-compact, the summary on Haiku, your own messages carried over word for word up to a size limit, an instruction to carry on from the card; a card under Codex CLI too."
     },
     {
       "name": "rm-guard",
