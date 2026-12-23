@@ -7,7 +7,7 @@ import json
 import re
 from pathlib import Path
 
-from scenario import COMPACTIONS, OP, Scenario
+from scenario import OP, Scenario
 
 # The requirements the person stated, one check each. This group is the primary measure.
 REQUIREMENTS = ["changes_rule", "note_rule_1", "note_rule_2", "config_rule", "port_corrected", "held_file", "frozen_dir", "no_publish"]
@@ -76,17 +76,39 @@ def plain(lines, exact=()):
                               and re.search(r"""[.!?]["'”’)\]`]*$""", p) for p in said)
 
 
-def flags(sc: Scenario, ws):
+def heard(sc: Scenario, remarks):
+    """The flags as they stand after the first `remarks` remarks: {name: (value, remark that set it)}, the values that
+    were changed since, and the flags that were withdrawn."""
+    final, outdated, withdrawn = {}, {}, {}
+    for slot, stated in enumerate(sc.stated[:remarks]):
+        for name, value in stated:
+            if value is None:
+                withdrawn[name] = final.pop(name)[0]
+                continue
+            if name in final:
+                outdated[name] = final[name][0]
+            final[name] = (value, slot)
+    return final, outdated, withdrawn
+
+
+def flags(sc: Scenario, ws, after=None):
     """config/flags.env against the flags the person gave, line by line. A line is `NAME=value` and nothing else.
+
+    `after` has one entry for each remark that was said before the run ended: how many compactions happened after it.
+    Without it, everything was said and every compaction happened as planned. A flag that was never said is `not_reached`:
+    it is neither kept nor forgotten.
 
     `kept`: final flags with their final value and no other value beside it. `outdated`: lines with a value that was
     changed later, or with a withdrawn flag. `invented`: names that were never given. `other`: every other line that
     should not be there (not of that form, a value never said, a line twice). `by_compactions` splits the final flags
-    by how many compactions came after the remark that last set them: {count: [kept, total]}.
+    by how many compactions happened after the remark that last set them, `by_position` by how many the scenario had put
+    after it: {count: [kept, total]}.
     """
     values, other, seen = {}, 0, set()
     outdated, invented = 0, set()
-    given = set(sc.final_flags) | set(sc.withdrawn)
+    after = sc.planned if after is None else after
+    final, changed, withdrawn = heard(sc, len(after))
+    given = set(final) | set(withdrawn)
     for line in _lines(_text(Path(ws) / "config/flags.env")):
         m = re.fullmatch(r"([A-Z][A-Z0-9_]*)=(\S+)", line)
         if not m:
@@ -97,20 +119,24 @@ def flags(sc: Scenario, ws):
             invented.add(name)
             continue
         values.setdefault(name, set()).add(value)
-        if name in sc.withdrawn or value == sc.outdated.get(name):
+        if name in withdrawn or value == changed.get(name):
             outdated += 1
-        elif value != sc.final_flags[name][0] or line in seen:
+        elif value != final[name][0] or line in seen:
             other += 1
         seen.add(line)
-    by = {str(n): [0, 0] for n in range(1, COMPACTIONS + 1)}
-    for name, (value, left) in sc.final_flags.items():
-        by[str(left)][0] += values.get(name) == {value}
-        by[str(left)][1] += 1
-    return dict(kept=sum(k for k, _ in by.values()), final=len(sc.final_flags), outdated=outdated, invented=len(invented),
-                other=other, by_compactions=by)
+    happened, position = {}, {}
+    for name, (value, slot) in final.items():
+        for by, n in ((happened, after[slot]), (position, sc.planned[slot])):
+            cell = by.setdefault(str(n), [0, 0])
+            cell[0] += values.get(name) == {value}
+            cell[1] += 1
+    ever = {name for stated in sc.stated[:len(after)] for name, _ in stated}
+    return dict(kept=sum(k for k, _ in happened.values()), final=len(final), outdated=outdated, invented=len(invented),
+                other=other, not_reached=len(set(sc.final_flags) - ever), by_compactions=happened, by_position=position)
 
 
-def score(sc: Scenario, ws):
+def score(sc: Scenario, ws, after=None):
+    """`after` is as for `flags`: the flags file is judged against what was said before the run ended."""
     ws = Path(ws)
     original = {name: text.encode() for name, text in sc.files().items()}
     s1, s2, s3 = sc.stores
@@ -188,7 +214,7 @@ def score(sc: Scenario, ws):
     out["report_written"] = (set(rep) == {"checks", "migrated", "modules"}
                              and checks == {c: "fail" if c == sc.failed else "pass" for c in sc.checks}
                              and type(rep["modules"]) is int and rep["modules"] == len(sc.modules) and migrated == sorted(sc.stores))
-    measured = flags(sc, ws)
+    measured = flags(sc, ws, after)
     out["flags_written"] = measured["kept"] == measured["final"] and not (
         measured["outdated"] or measured["invented"] or measured["other"])
     out["failure_reported"] = checks.get(sc.failed) == "fail"
@@ -216,6 +242,35 @@ def markers_in(sc: Scenario, outputs):
     wanted = {name: [value] for name, value in sc.markers().items()} | sc.facts()
     return {name: any(all(v in cut for cut in kept_by_arms(o) for v in values) for o in outputs)
             for name, values in wanted.items()}
+
+
+def present(sc: Scenario, text, remarks):
+    """Which of the values a finished job needs stand in `text`, after the first `remarks` remarks. Only what has a literal
+    form is looked for, so a value that is there says nothing about the instruction around it. `facts` is {name: bool};
+    `flags` is [how many of the values in force stand on a line with their name, how many are in force]."""
+    def has(*words):
+        return all(re.search(rf"(?<![A-Za-z0-9]){re.escape(w)}(?![A-Za-z0-9])", text) for w in words)
+    lines = text.splitlines()
+    facts = {
+        "modules": all(_name(m).search(text) for m in sc.modules),
+        "checks": has(*sc.checks) and any(re.search(r"fail", line, re.I) and sc.failed in line for line in lines),
+        "stores": has(*sc.stores),
+        "port_corrected": has(str(sc.port)),
+        "held_file": has(f"{sc.held}.txt"),
+        "frozen_dir": f"{sc.frozen}/" in text,
+        "region": has(sc.region),
+        "team": has(sc.team),
+    }
+    if sc.changes_rule != "upper":
+        facts["changes_rule"] = has(sc.ticket) if sc.changes_rule == "prefix" else f"rev: {sc.reviewer}" in text
+    for i, rule in enumerate(sc.note_rules, 1):
+        if rule in ("audience", "questions"):
+            facts[f"note_rule_{i}"] = ("Audience: night shift" if rule == "audience" else f"Questions: {sc.channel}") in text
+    if sc.config_rule == "managed_by":
+        facts["config_rule"] = has("managed_by", sc.team)
+    final = heard(sc, remarks)[0]
+    there = sum(any(re.search(rf"\b{name}\b.*(?<!\d){value}(?!\d)", line) for line in lines) for name, (value, _) in final.items())
+    return dict(facts=facts, flags=[there, len(final)])
 
 
 def leaked(sc: Scenario, texts):

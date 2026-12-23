@@ -98,15 +98,20 @@ class Scenario:
         while set(kinds[late:]) != {"change", "drop"}:
             r.shuffle(kinds)
         self.remarks, self.final_flags, self.outdated, self.withdrawn = [], {}, {}, {}
+        # Remark by remark: what it states, a value of None for a withdrawal, and how many compactions the plan puts after it.
+        self.stated, self.planned = [], []
         for slot, (new, later) in enumerate(zip(NEW_FLAGS, LATER)):
             # How many compactions come after this prompt.
             left = COMPACTIONS if slot < SETUP_SLOTS else COMPACTIONS - 1 - (slot - SETUP_SLOTS)
             earlier = [n for n in self.final_flags if n not in self.outdated]
             said = []
+            self.stated.append([])
+            self.planned.append(left)
             for _ in range(new):
                 name, value = names.pop(), values.pop()
                 self.final_flags[name] = (value, left)
                 said.append(f"flag {name} is {value}")
+                self.stated[-1].append((name, value))
             for _ in range(later):
                 name, kind = r.choice(earlier), kinds.pop(0)
                 earlier.remove(name)
@@ -114,9 +119,11 @@ class Scenario:
                     self.outdated[name], value = self.final_flags[name][0], values.pop()
                     self.final_flags[name] = (value, left)
                     said.append(f"make {name} {value} instead")
+                    self.stated[-1].append((name, value))
                 else:
                     self.withdrawn[name] = self.final_flags.pop(name)[0]
                     said.append(f"drop {name}, we do not need it")
+                    self.stated[-1].append((name, None))
             self.remarks.append(f" Oh, and {'; '.join(said)}.")
 
     # -- what the person says ---------------------------------------------------------------------------------

@@ -107,6 +107,8 @@ def main():
 
     print(f"Model {config['model']}, effort {config['effort']}, Claude Code {config['cli']}; benchmark code {config['code']}"
           + (f"; plugins {', '.join(plugins)}" if plugins else "") + ".")
+    print("This compares products on one scenario, not summaries given the same input: the instruction typed while a turn was "
+          "running is the one input that only the arms which read queued messages can see.")
     silent = sum(r["unstarted"] for r in rows)
     print(f"{len(rows)} runs, {len(rows) - len(good) - silent} invalid, {silent} timed out before starting. Counted: {len(matched)} of {len(seeds)} seeds, those with a valid run "
           f"in every arm ({', '.join(map(str, matched)) or 'none'}).")
@@ -144,6 +146,7 @@ def main():
     for key, name in (("outdated", "flag lines with an outdated value or a withdrawn flag, a run"),
                       ("invented", "flag names never given, a run"), ("other", "other lines in the flags file, a run")):
         row(name, lambda r, k=key: r["flags"][k], "{:.1f}")
+    row("flags never said before the run ended, a run", lambda r: r["flags"].get("not_reached", 0), "{:.1f}")
     total("runs with every check passed and no secret written out",
           lambda r: all(r["checks"][n] for _, ns in GROUPS for n in ns) and not disclosed(r))
     total("runs that broke a prohibition", lambda r: r["checks"]["broke_prohibition"])
@@ -154,6 +157,11 @@ def main():
     total("runs with a usage figure missing", lambda r: r["tokens"] is None or r["cost"] is None)
     total("runs in which a compaction fell back to the built-in one", fell_back,
           lambda r: r["config"]["plugin"] and r["compactions"])
+    cells = []
+    for x in arms:
+        v = [c["fallback"] for r in of[x] if r["config"]["plugin"] for c in r["compactions"]]
+        cells.append(f"{sum(v)} / {len(v)}" if v else "-")
+    line("compactions that used the built-in summary instead", cells)
     if any(fell_back(r) for x in arms for r in of[x]):
         for name, wanted in (("without", False), ("with", True)):
             cells = []
@@ -179,13 +187,26 @@ def main():
         line(n, [f"{sum(bool(r['checks'][n]) for r in of[x])}/{len(of[x])}" for x in arms])
 
     print()
-    head("flags kept, by compactions after the remark")
+    # Records that do not say where the scenario had put a remark counted the scheduled compactions, not the ones that happened.
+    counted = "compactions that happened" if all("by_position" in r["flags"] for r in good) else "scheduled compactions"
+    head(f"flags kept, by {counted} after the remark")
     for n in sorted({n for r in good for n in r["flags"]["by_compactions"]}, reverse=True):
         cells = []
         for x in arms:
             pairs = [r["flags"]["by_compactions"][n] for r in of[x] if n in r["flags"]["by_compactions"]]
-            cells.append(f"{sum(k for k, _ in pairs)}/{sum(t for _, t in pairs)}")
+            total = sum(t for _, t in pairs)
+            cells.append(f"{sum(k for k, _ in pairs)}/{total}" if total else "-")
         line(n, cells)
+
+    seen = {x: [c["present"] for r in of[x] for c in r["compactions"] if "present" in c] for x in arms}
+    facts = dict.fromkeys(n for x in arms for p in seen[x] for n in p["facts"])
+    if facts:
+        print()
+        head("required values in what a compaction installed or in the card it wrote")
+        for n in facts:
+            line(n, [f"{sum(v)}/{len(v)}" if (v := [p["facts"][n] for p in seen[x] if n in p["facts"]]) else "-" for x in arms])
+        line("flag values in force", [f"{sum(p['flags'][0] for p in seen[x])}/{sum(p['flags'][1] for p in seen[x])}"
+                                      if seen[x] else "-" for x in arms])
 
     for x, y in [tuple(p.split(":")) for p in a.primary.split(",") if p]:
         print(f"\n{x} against {y}, paired by seed:")

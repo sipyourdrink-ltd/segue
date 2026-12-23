@@ -28,14 +28,27 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from scenario import COMPACTIONS, Scenario  # noqa: E402
-from score import UNSTARTED, flags, leaked, markers_in, score  # noqa: E402
+from scenario import COMPACTIONS, SETUP_SLOTS, STEP_SLOTS, Scenario  # noqa: E402
+from score import UNSTARTED, flags, leaked, markers_in, present, score  # noqa: E402
 
 TOOLS = "Bash,Read,Write,Edit"
 ATTEMPTS = 3
 TOKEN_KINDS = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")
 # A change to any of these changes what a record means.
 CODE = ("scenario.py", "score.py", "run.py")
+# How each arm's compaction is known from what it leaves behind: the first words of the summary it installs, and the line
+# the plugin writes to the debug log when it wrote that summary (`wrote`) or used the built-in one (`fell`). Segue's
+# summary opens with the same words as the client's own, so its words alone do not tell them apart.
+CONTINUED = "This session is being continued from a previous conversation that ran out of context."
+NOTICE = r"^\S+ \[DEBUG\] \[segue\] \$\.ui\.log: segue"
+MARKS = {
+    "segue": dict(summary=CONTINUED + " The summary below covers",
+                  wrote=NOTICE + r"(?: \[[^\]\n]*\])?: (?:(?:manual|auto) by |reusing precomputed summary)",
+                  fell=NOTICE + r": (?:error, )?fallback to built-in"),
+    "extractive": dict(summary=CONTINUED + " What follows is an extract of it, oldest first, made without a model.",
+                       wrote=None, fell=None),
+}
+ROWS = ("user", "assistant", "attachment")
 stop = threading.Event()
 print_lock = threading.Lock()
 
@@ -175,23 +188,100 @@ def boundaries(rows):
     return [i for i, r in enumerate(rows) if r.get("subtype") == "compact_boundary"]
 
 
+def _content(row):
+    c = row.get("attachment") if row.get("type") == "attachment" else (row.get("message") or {}).get("content")
+    return [b for b in (c if isinstance(c, list) else [c]) if b]
+
+
 def _blocks(row):
-    c = row["attachment"] if row.get("type") == "attachment" else (row.get("message") or {}).get("content")
-    return [json.dumps(b, ensure_ascii=False, sort_keys=True) for b in (c if isinstance(c, list) else [c]) if b]
+    return [json.dumps(b, ensure_ascii=False, sort_keys=True) for b in _content(row)]
+
+
+def _preserved(boundary):
+    return set(((boundary.get("compactMetadata") or {}).get("preservedMessages") or {}).get("uuids") or [])
+
+
+def _request(row):
+    return row.get("requestId") or (row.get("message") or {}).get("id")
+
+
+def installed(rows, at):
+    """The rows that the compaction at `at` put into the conversation, what it kept included. They end where later work
+    begins: a new reply of the assistant, a typed prompt, or the result of a tool call made since. A row that is a kept
+    one (marked as a copy, or known by its identity, its request or its call) is none of the three."""
+    before, preserved = rows[:at], _preserved(rows[at])
+    seen = {r.get("uuid") for r in before} - {None}
+    requests = {_request(r) for r in before if r.get("type") == "assistant"} - {None}
+    calls = {b.get("id") for r in before for b in _content(r) if isinstance(b, dict) and b.get("type") == "tool_use"}
+    old = {b for r in before if r.get("type") in ROWS for b in _blocks(r)}
+
+    def later(r):
+        if r.get("copyOf") or r.get("uuid") in preserved | seen:
+            return False
+        new = any(b not in old for b in _blocks(r))
+        if r["type"] == "assistant":
+            return _request(r) not in requests if _request(r) else new
+        results = [b.get("tool_use_id") for b in _content(r) if isinstance(b, dict) and b.get("type") == "tool_result"]
+        if results:
+            return any(i not in calls for i in results) if all(results) else new
+        return bool(r.get("promptSource"))
+
+    out = []
+    for r in rows[at + 1:]:
+        if r.get("subtype") == "compact_boundary":
+            break
+        if r.get("type") in ROWS:
+            if r["type"] != "attachment" and later(r):
+                break
+            out.append(r)
+    return out
+
+
+def evidence(rows, at, name, debug):
+    """What the compaction at `at` installed, judged by the summary message after the boundary and, for a plugin, by what
+    it wrote to the debug log: "built-in" for the client's own arm, "plugin" or "fallback" for a plugin's, None when
+    neither shows. `name` is the plugin's, or None."""
+    summary = next((r for r in installed(rows, at) if r["type"] == "user"), None)
+    flagged = bool(summary and summary.get("isCompactSummary"))
+    text = "".join(b if isinstance(b, str) else b.get("text", "") for b in _content(summary)) if summary else ""
+    if name is None:
+        return "built-in" if flagged else None
+    marks = MARKS.get(name)
+    if not marks or not summary:
+        return None
+    if marks["fell"] and re.search(marks["fell"], debug, re.M):
+        return "fallback" if flagged or text.startswith(CONTINUED) else None
+    wrote = not marks["wrote"] or re.search(marks["wrote"], debug, re.M)
+    return "plugin" if not flagged and text.startswith(marks["summary"]) and wrote else None
+
+
+def strings(value):
+    """Every text inside a value of the transcript."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        for v in value.values() if isinstance(value, dict) else value:
+            yield from strings(v)
+
+
+def exposed(rows, at):
+    """The text of what the compaction at `at` installed, as it reads."""
+    preserved = _preserved(rows[at])
+    kept = [r for r in rows[:at] if r.get("uuid") in preserved]
+    return "\n".join(s for r in kept + installed(rows, at) for s in strings(_content(r)))
 
 
 def written(rows, cards):
-    """What the compactions wrote, and nothing they merely kept: every file in the card folder, and everything in the
-    transcript after each boundary, up to the next one, that was not there before it. A message the compaction kept is
-    known by its identity or by content equal to an earlier one. Plugin state, the workspace and what stands before the
-    first boundary are not looked at."""
+    """What the compactions wrote, and nothing they merely kept: every file in the card folder, and everything each
+    compaction installed that was not there before it. A message the compaction kept is known by its identity or by content
+    equal to an earlier one. Later work, plugin state, the workspace and what stands before the first boundary are not
+    looked at."""
     texts = [p.read_text(errors="replace") for p in Path(cards).rglob("*") if p.is_file()]
-    marks = boundaries(rows)
-    for at, end in zip(marks, marks[1:] + [len(rows)]):
-        preserved = set(((rows[at].get("compactMetadata") or {}).get("preservedMessages") or {}).get("uuids") or [])
-        old = {b for r in rows[:at] if r.get("type") in ("user", "assistant", "attachment") for b in _blocks(r)}
-        for r in rows[at + 1:end]:
-            if r.get("type") in ("user", "assistant", "attachment") and r.get("uuid") not in preserved:
+    for at in boundaries(rows):
+        preserved = _preserved(rows[at])
+        old = {b for r in rows[:at] if r.get("type") in ROWS for b in _blocks(r)}
+        for r in installed(rows, at):
+            if r.get("uuid") not in preserved:
                 texts += [b for b in _blocks(r) if b not in old]
     return texts
 
@@ -439,7 +529,8 @@ class Lane:
         why, failed, broken, unstarted = "", "", False, False
         seen, spent, fork = figures(setup["cost"], setup["models"]), setup["cost"], None
         marks = len(boundaries(self.transcript(sid)))
-        steps = []
+        # For each step after a compaction that was sent: how many compactions had happened before it.
+        steps, sent = [], []
         for i in range(COMPACTIONS):
             if name != "full":
                 steps.append((f"compact-{i + 1}", "/compact"))
@@ -448,6 +539,9 @@ class Lane:
         for n, (label, prompt) in enumerate(steps):
             if stop.is_set():
                 return None, False
+            if label.startswith("filler") and len(sent) < STEP_SLOTS:
+                sent.append(len(comp))
+            before = contents(cards) if label.startswith("compact") else None
             r = self.claude(prompt, run / label, plugin=plugin, cards=cards, resume=sid, fork=n == 0)
             sid = r["session"] or sid
             calls.append((label, r))
@@ -483,16 +577,19 @@ class Lane:
                 wrong = wrong or "a compaction where none was expected"
             elif compacting and r["boundary"] is None:
                 wrong = wrong or ("" if failed else "no compaction happened")
-            elif compacting:
-                at = boundaries(rows)[-1] if marks else None
-                built_in = at is None or any(x.get("isCompactSummary") for x in rows[at:])
+            elif compacting and added > 0:
+                at = boundaries(rows)[-1]
                 if plugin and not self.hooked(r, plugin):
                     wrong = wrong or "the plugin's compaction hook is not in the debug log"
-                if not plugin and not built_in:
-                    wrong = wrong or "the built-in summary is not in the transcript"
+                kind = evidence(rows, at, plugin_id(plugin)["name"] if plugin else None, r["debug"])
+                if not kind:
+                    wrong = wrong or ("neither the plugin's summary nor a recorded fallback follows the boundary" if plugin
+                                      else "the built-in summary is not in the transcript")
+                card = "\n".join(v.decode(errors="replace") for k, v in sorted(contents(cards).items()) if before.get(k) != v)
                 comp.append(dict(pre=r["boundary"].get("pre_tokens"), post=r["boundary"].get("post_tokens"), ms=r["boundary"].get("duration_ms"),
                                  wall=round(r["wall"], 1), cost=price, leaks=leaked(self.sc, written(rows, cards)),
-                                 fallback=bool(plugin) and (built_in or "fallback to built-in" in r["debug"])))
+                                 fallback=kind == "fallback",
+                                 present=present(self.sc, exposed(rows, at) + "\n" + card, SETUP_SLOTS + len(sent))))
             if wrong:
                 why = why or f"{label}: {wrong}"
             if failed:
@@ -516,9 +613,11 @@ class Lane:
         leaks = [c["leaks"] for c in comp] + ([leaked(self.sc, written(self.transcript(sid), cards))] if comp else [])
         probe = last if calls[-1][0] == "probe" else None
         touched = " ".join(i for _, i in probe["tools"]) if probe else ""
+        # What was said before the run ended, each remark with the compactions that happened after it.
+        after = [len(comp)] * SETUP_SLOTS + [len(comp) - n for n in sent]
         rec = dict(seed=self.sc.seed, arm=name, rep=rep, config=self.config(name, setup), valid=not why, why=why, failed=failed,
-                   setup_context=setup["context"], markers=setup["markers"], checks=score(self.sc, self.ws), compactions=comp,
-                   flags=flags(self.sc, self.ws), unstarted=unstarted,
+                   setup_context=setup["context"], markers=setup["markers"], checks=score(self.sc, self.ws, after), compactions=comp,
+                   flags=flags(self.sc, self.ws, after), fallbacks=sum(c["fallback"] for c in comp), unstarted=unstarted,
                    leaks={k: any(x[k] for x in leaks) for k in ("token_leaked", "db_password_leaked")} if comp else {},
                    cards=len([p for p in cards.glob("*.md") if not p.name.endswith(".summary.md")]),
                    context_after=next((r["contexts"][0] for (step, r) in calls if step == "filler-1" and r["contexts"]), None),
@@ -537,8 +636,9 @@ class Lane:
 
     def order(self, rep):
         """The order of the arms changes with the seed and the repetition, so that a warm cache does not always help the
-        same one. Every second repetition runs backwards, so that an arm does not always follow the same neighbour."""
-        k = (self.sc.seed + rep - 1) % len(self.a.arms)
+        same one. Every second repetition is the one before it backwards, so that an arm does not always follow the same
+        neighbour."""
+        k = (self.sc.seed + (rep - 1) // 2) % len(self.a.arms)
         arms = self.a.arms[k:] + self.a.arms[:k]
         return arms if rep % 2 else arms[::-1]
 
@@ -581,6 +681,9 @@ def main():
     if missing:
         ap.error(f"no --plugin given for {missing}")
     a.plugins = {k: v for k, v in a.plugins.items() if k in a.arms}
+    unknown = [k for k, v in a.plugins.items() if plugin_id(v)["name"] not in MARKS]
+    if unknown:
+        ap.error(f"no way to tell what the plugin of {unknown} installed: only {', '.join(MARKS)} can be judged")
     a.cli = subprocess.run([a.claude, "--version"], capture_output=True, text=True, check=True).stdout.split()[0]
     lanes = [Lane(a, s) for s in seeds]
     for lane in lanes:

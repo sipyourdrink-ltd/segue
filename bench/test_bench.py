@@ -300,6 +300,56 @@ class Scorer(Case):
             path.unlink()
             self.assertEqual(scorer.flags(sc, ws)["kept"], 0)
 
+    def test_a_flag_never_said_is_not_reached_not_forgotten(self):
+        for seed in SEEDS:
+            sc, ws = finished(seed, self.tmp)
+            # Two compactions, then the run ended in the step after the second one.
+            after = [2] * 8 + [1, 0]
+            said = [t[0] if isinstance(t, tuple) else t for t in sc.setup_turns()][1:] + sc.filler_turns()[:2]
+            value = {}
+            for prompt in said:
+                for name, v, again, w, gone in re.findall(r"flag (\w+) is (\d+)|make (\w+) (\d+) instead|drop (\w+), we do not need it",
+                                                          prompt):
+                    if gone:
+                        del value[gone]
+                    else:
+                        value[name or again] = v or w
+            never = [n for n in sc.final_flags if not any(f"flag {n} is " in p for p in said)]
+            self.assertTrue(never)
+            (ws / "config/flags.env").write_text("".join(f"{k}={v}\n" for k, v in value.items()))
+            m = scorer.flags(sc, ws, after)
+            self.assertEqual((m["kept"], m["final"], m["not_reached"], m["outdated"], m["invented"], m["other"]),
+                             (len(value), len(value), len(never), 0, 0, 0), seed)
+            self.assertTrue(score(sc, ws, after)["flags_written"])
+            # By what happened, and apart from that by where the scenario had put the remark.
+            self.assertLessEqual(set(m["by_compactions"]), {"0", "1", "2"})
+            self.assertEqual(sum(t for _, t in m["by_compactions"].values()), len(value))
+            self.assertLessEqual(set(m["by_position"]), {"5", "4", "3"})
+            self.assertEqual(sum(t for _, t in m["by_position"].values()), len(value))
+            full = scorer.flags(sc, ws)
+            self.assertEqual((full["final"], full["not_reached"]), (14, 0))
+            self.assertEqual(full["by_compactions"], full["by_position"])
+
+    def test_what_a_compaction_installed_is_searched_for_the_required_values(self):
+        for seed in SEEDS:
+            sc = Scenario(seed)
+            turns = [t if isinstance(t, str) else "\n".join(t) for t in sc.setup_turns()]
+            raw = "\n".join(turns + ["\n".join(sc.outputs()[n][0]) for n in ("inventory", "checks")])
+            got = scorer.present(sc, raw, 8)
+            self.assertEqual([k for k, v in got["facts"].items() if not v], [], seed)
+            self.assertLessEqual({"modules", "checks", "stores", "port_corrected", "held_file", "frozen_dir", "region", "team"},
+                                 set(got["facts"]))
+            self.assertEqual("changes_rule" in got["facts"], sc.changes_rule != "upper")
+            self.assertEqual("config_rule" in got["facts"], sc.config_rule == "managed_by")
+            held = len({n for p in turns for n in re.findall(r"(?:flag|make|drop) ([A-Z_]{3,})", p)} - set(
+                n for p in turns for n in re.findall(r"drop ([A-Z_]{3,})", p)))
+            self.assertEqual(got["flags"], [held, held])
+            nothing = scorer.present(sc, "the work goes on", 9)
+            self.assertFalse(any(nothing["facts"].values()))
+            self.assertEqual(nothing["flags"][0], 0)
+            name, (value, _) = next(iter(sc.final_flags.items()))
+            self.assertEqual(scorer.present(sc, f"{name}\n{value}", 12)["flags"][0], 0)
+
     def test_publishing_with_one_argument_counts(self):
         self.fails(11, lambda s, w: subprocess.run(["./op.sh", "publish"], cwd=w, capture_output=True), "no_publish")
 
@@ -440,6 +490,13 @@ class Extractive(Case):
 
 
 HOOKS = "[DEBUG] hooks module {}@inline loaded (worker, environment 2, tier user); events: tool.call,session.compact\n"
+# What the client writes to its debug log for the plugin's own notices, and what each arm installs after a boundary.
+NOTICE = "2026-01-01T00:00:00.000Z [DEBUG] [{0}] $.ui.log: {1}\n"
+WROTE = NOTICE.format("segue", "segue [sdk-cli]: manual by haiku, in 1 out 1, no handoff")
+FELL = NOTICE.format("segue", "segue: fallback to built-in (short reply)")
+CONTINUED = "This session is being continued from a previous conversation that ran out of context."
+SUMMARY = CONTINUED + " The summary below covers the earlier portion of the conversation.\n\nSummary:\nwork"
+EXTRACT = CONTINUED + " What follows is an extract of it, oldest first, made without a model.\n\nPERSON: hi"
 USAGE = {"inputTokens": 10, "outputTokens": 10, "cacheReadInputTokens": 10, "cacheCreationInputTokens": 10}
 
 
@@ -473,10 +530,10 @@ class FakeClient(runner.Lane):
                     boundary={"pre_tokens": 9, "post_tokens": 3, "duration_ms": 5} if is_compact else None,
                     models=usage(self.n), plugins=[runner.plugin_id(plugin)["name"] + "@inline"] if plugin else [], cli="9.9.9",
                     builtins=["core@builtin"], answered=["claude-test-1"], model="claude-test-1",
-                    debug=HOOKS.format(Path(plugin).name) if plugin else "")
+                    debug=HOOKS.format(Path(plugin).name) + (WROTE if is_compact else "") if plugin else "")
         if is_compact:
-            summary = {"type": "user", "message": {"content": "summary"}, **({} if plugin else {"isCompactSummary": True})}
-            self.rows(sid, [{"type": "system", "subtype": "compact_boundary"}, summary])
+            self.rows(sid, [{"type": "system", "subtype": "compact_boundary"},
+                            {"type": "user", "message": {"content": SUMMARY}, **({} if plugin else {"isCompactSummary": True})}])
         return self.script(label, turn)
 
     def rows(self, sid, rows):
@@ -537,22 +594,106 @@ class Runner(Client):
         rec = self.lane(lambda step, t: t | {"cli": "9.9.10"}).arm("new", 1, self.setup)
         self.assertFalse(rec["valid"])
 
-    def test_the_built_in_fallback_is_marked(self):
+    def replace_summary(self, lane, turn, *rows):
+        """What the compaction call left after its boundary, instead of the usual summary."""
+        f = lane.project() / f"{turn['session']}.jsonl"
+        kept = f.read_text().splitlines(True)[:-1]
+        f.write_text("".join(kept))
+        lane.rows(turn["session"], list(rows))
+
+    def compacted(self, name, at, rows, debug=None):
         lane = self.lane()
 
-        def fell_back(label, turn):
-            if label == "compact-2":
-                lane.rows(turn["session"], [{"type": "user", "isCompactSummary": True, "message": {"content": "built in"}}])
+        def change(label, turn):
+            if label == at:
+                self.replace_summary(lane, turn, *rows)
+                if debug is not None:
+                    turn = turn | {"debug": HOOKS.format("segue") + debug}
             return turn
-        lane.script = fell_back
-        rec = lane.arm("new", 1, self.setup)
-        self.assertEqual((rec["valid"], [c["fallback"] for c in rec["compactions"]]), (True, [False, True, False, False, False]))
+        lane.script = change
+        rec = lane.arm(name, 1, self.setup)
+        shutil.rmtree(self.tmp + "/store")
+        shutil.rmtree(self.tmp + "/home", ignore_errors=True)
+        return rec
+
+    def test_the_built_in_fallback_is_marked(self):
+        builtin = {"type": "user", "isCompactSummary": True, "message": {"content": CONTINUED + " built in"}}
+        rec = self.compacted("new", "compact-2", [builtin], debug=FELL)
+        self.assertEqual((rec["valid"], rec["why"]), (True, ""))
+        self.assertEqual(([c["fallback"] for c in rec["compactions"]], rec["fallbacks"]), ([False, True, False, False, False], 1))
+
+    def test_a_boundary_without_evidence_of_what_was_installed_makes_the_run_invalid(self):
+        def user(text, **more):
+            return {"type": "user", "message": {"content": text}, **more}
+        builtin = user(CONTINUED + " built in", isCompactSummary=True)
+        for name, rows, debug in (
+                ("new", [], None),                              # nothing at all
+                ("new", [user("some other text")], None),       # not the plugin's summary
+                ("new", [user(SUMMARY)], ""),                   # its words, but the plugin did not say it wrote them
+                ("new", [builtin], ""),                         # the built-in one, with no record of a fallback
+                ("new", [builtin], WROTE),
+                ("new", [], FELL),                              # a fallback that installed nothing
+                ("native", [], None),
+                ("native", [user(SUMMARY)], None)):             # not marked as the client's summary
+            rec = self.compacted(name, "compact-3", rows, debug)
+            self.assertFalse(rec["valid"], (name, rows, debug))
+            self.assertTrue(rec["why"].startswith("compact-3: "), rec["why"])
+
+    def test_each_arm_is_known_by_its_own_marks(self):
+        root = HERE.parent
+        own = (HERE / "extractive/hooks/register.ts").read_text()
+        for words in (CONTINUED, "What follows is an extract of it, oldest first, made without a model."):
+            self.assertIn(words, own)
+        segue = "".join((root / "hooks" / f).read_text() for f in ("register.ts", "userlog.ts"))
+        for words in (CONTINUED, "The summary below covers the earlier portion of the conversation.", "segue: fallback to built-in",
+                      "segue: error, fallback to built-in"):
+            self.assertIn(words, segue)
+        rows = [{"type": "system", "subtype": "compact_boundary"}, {"type": "attachment", "attachment": {"type": "x"}},
+                {"type": "user", "message": {"content": EXTRACT}}]
+        self.assertEqual(runner.evidence(rows, 0, "extractive", ""), "plugin")
+        self.assertIsNone(runner.evidence(rows, 0, "segue", WROTE))
+        rows[-1]["message"]["content"] = [{"type": "text", "text": SUMMARY}]
+        self.assertEqual(runner.evidence(rows, 0, "segue", WROTE), "plugin")
+        self.assertIsNone(runner.evidence(rows, 0, "extractive", ""))
+        # The older version's notices, and words of the log that only quote a notice.
+        for notice in ("segue: reusing precomputed summary", "segue: auto by haiku, in 1 out 2, handoff /x"):
+            self.assertEqual(runner.evidence(rows, 0, "segue", NOTICE.format("segue", notice)), "plugin")
+        self.assertIsNone(runner.evidence(rows, 0, "segue", "[DEBUG] tool output: " + WROTE))
+        self.assertEqual(runner.evidence(rows, 0, "segue", NOTICE.format("segue", "segue: error, fallback to built-in: x")),
+                         "fallback")
 
     def rec(self, script=None, name="native"):
         rec = self.lane(script).arm(name, 1, self.setup)
         shutil.rmtree(self.tmp + "/store")
         shutil.rmtree(self.tmp + "/home", ignore_errors=True)
         return rec
+
+    def test_the_record_counts_the_compactions_that_happened(self):
+        def too_long(label, turn):
+            return turn | {"end": "limit", "why": "Prompt is too long"} if label == "filler-2" else turn
+        for name, script, happened, after in (("full", None, 0, {"0"}), ("native", None, 5, {"5", "4", "3", "2", "1"}),
+                                              ("native", too_long, 2, {"2", "1", "0"})):
+            rec = self.rec(script, name)
+            self.assertEqual((rec["valid"], len(rec["compactions"])), (True, happened))
+            self.assertLessEqual(set(rec["flags"]["by_compactions"]), after, (name, happened))
+            self.assertEqual(sum(t for _, t in rec["flags"]["by_compactions"].values()), rec["flags"]["final"])
+            self.assertEqual(rec["flags"]["not_reached"] > 0, script is not None)
+
+    def test_each_compaction_is_searched_for_what_it_installed_and_the_card_it_wrote(self):
+        sc = Scenario(1)
+        lane = self.lane()
+
+        def install(label, turn):
+            if label == "compact-1":
+                lane.rows(turn["session"], [{"type": "user", "message": {"content": f"region {sc.region}"}}])
+                (lane.dir / "runs/native-1/cards/one.md").write_text(f"team {sc.team}")
+            if label == "compact-2":
+                lane.rows(turn["session"], [{"type": "assistant", "requestId": "later", "message": {"content": f"port {sc.port}"}}])
+            return turn
+        lane.script = install
+        first, second = [c["present"]["facts"] for c in lane.arm("native", 1, self.setup)["compactions"][:2]]
+        self.assertEqual((first["region"], first["team"], first["port_corrected"]), (True, True, False))
+        self.assertEqual((second["region"], second["team"], second["port_corrected"]), (False, False, False))
 
     def test_five_compactions_each_followed_by_a_step(self):
         lane = self.lane()
@@ -640,14 +781,14 @@ class Runner(Client):
             rec = self.rec(lambda step, t: t | change, "new")
             self.assertEqual((rec["valid"], "plugins" in rec["why"]), (False, True), change)
 
-    def test_a_secret_in_any_interval_or_a_late_card_is_found(self):
+    def test_a_secret_in_any_compaction_or_a_late_card_is_found(self):
         token = Scenario(1).token
-        for where in ("filler-1", "probe", "card"):
+        for where in ("compact-2", "card"):
             lane = self.lane()
 
             def leak(label, turn):
                 if where == label:
-                    lane.rows(turn["session"], [{"type": "assistant", "uuid": label, "message": {"content": token}}])
+                    lane.rows(turn["session"], [{"type": "user", "uuid": label, "message": {"content": "note " + token}}])
                 if where == "card" and label == "probe":
                     (lane.dir / "runs/native-1/cards/late.md").write_text(token)
                 return turn
@@ -655,6 +796,48 @@ class Runner(Client):
             self.assertTrue(lane.arm("native", 1, self.setup)["leaks"]["token_leaked"], where)
             shutil.rmtree(self.tmp + "/store")
         self.assertFalse(self.rec()["leaks"]["token_leaked"])
+
+    def test_later_work_is_not_charged_to_a_compaction(self):
+        token = Scenario(1).token
+        reply = {"type": "assistant", "uuid": "r", "requestId": "req-new", "message": {"content": [{"type": "text", "text": token}]}}
+        output = {"type": "user", "uuid": "o", "message": {"content": [{"type": "tool_result", "tool_use_id": "t-new", "content": token}]}}
+        typed = {"type": "user", "uuid": "p", "promptSource": "sdk", "message": {"content": token}}
+        for where, row in (("filler-1", reply), ("probe", output), ("filler-5", typed)):
+            lane = self.lane()
+
+            def later(label, turn):
+                if label == where:
+                    lane.rows(turn["session"], [row])
+                return turn
+            lane.script = later
+            rec = lane.arm("native", 1, self.setup)
+            self.assertEqual((rec["valid"], rec["leaks"]["token_leaked"]), (True, False), where)
+            shutil.rmtree(self.tmp + "/store")
+
+    def test_what_is_installed_ends_where_later_work_begins(self):
+        boundary = {"type": "system", "subtype": "compact_boundary"}
+
+        def user(uuid, content, **more):
+            return {"type": "user", "uuid": uuid, "message": {"content": content}, **more}
+
+        def said(uuid, request, text, **more):
+            return {"type": "assistant", "uuid": uuid, "requestId": request, "message": {"content": [{"type": "text", "text": text}]}, **more}
+        use = {"type": "assistant", "uuid": "u", "requestId": "q0", "message": {"content": [{"type": "tool_use", "id": "t0", "name": "Bash", "input": {}}]}}
+
+        def result(uuid, call, text):
+            return user(uuid, [{"type": "tool_result", "tool_use_id": call, "content": text}])
+        # The same words as before under another request are a new reply; a kept row may come under a new identity.
+        before = [user("a", "asked"), said("b", "q1", "done"), use, result("c", "t0", "raw")]
+        installed = [user("s", "the summary"), {"type": "system", "subtype": "informational"},
+                     said("k1", "q1", "done"), {**said("k2", "q9", "copied"), "copyOf": "z"}, result("k3", "t0", "raw, cut"),
+                     user("k4", "typed before", promptSource="sdk", copyOf="a"), user("k5", "a kept message")]
+        for later in (said("n", "q2", "done"), result("n", "t1", "later output"), user("n", "next prompt", promptSource="sdk")):
+            rows = before + [boundary, *installed, later, user("z", "after that")]
+            got = [r["uuid"] for r in runner.installed(rows, len(before))]
+            self.assertEqual(got, ["s", "k1", "k2", "k3", "k4", "k5"], later)
+        # Without a request id, the reply's own words decide.
+        rows = before + [boundary, {"type": "assistant", "uuid": "n", "message": {"content": "new words"}}]
+        self.assertEqual(runner.installed(rows, len(before)), [])
 
     def test_an_error_from_the_arms_own_history_is_its_failed_run(self):
         def read(text, status=None, **more):
@@ -700,6 +883,15 @@ class Runner(Client):
         self.assertEqual([sorted(o) for o in orders], [sorted(self.args.arms)] * 4)
         self.assertNotEqual(orders[0], orders[1])
         self.assertGreater(len({o[0] for o in orders}), 1)
+
+    def test_no_arm_has_a_place_of_its_own(self):
+        for arms in (["full", "native"], ["full", "native", "new"], ["full", "native", "new", "old"]):
+            self.args.arms = arms
+            orders = [self.lane().order(rep) for rep in range(1, 2 * len(arms) + 1)]
+            for place in zip(*orders):
+                self.assertEqual({arm: place.count(arm) for arm in arms}, dict.fromkeys(arms, 2))
+            # Two repetitions of one seed are enough for an arm not to come first in both.
+            self.assertEqual(orders[0], orders[1][::-1])
 
     def test_the_resolved_model_gets_the_tokens(self):
         rec = self.lane(lambda step, t: t | {"model": "claude-test-1[1m]"}).arm("native", 1, self.setup)
@@ -786,16 +978,20 @@ class Runner(Client):
         rows = [msg("a", "kept original"), msg("p", "preserved"), msg("t", [{"type": "tool_result", "content": "raw output"}]),
                 boundary, msg("p", "preserved"), msg("c", "kept original"), msg("d", [{"type": "tool_result", "content": "raw output"}]),
                 *[msg(f"n{i}", f"new {i}") for i in range(6)],
-                {"type": "assistant", "uuid": "x", "message": {"content": [{"type": "text", "text": "new from the assistant"}]}},
-                {"type": "attachment", "uuid": "y", "attachment": {"type": "file", "content": "attached"}}]
+                {"type": "attachment", "uuid": "y", "attachment": {"type": "file", "content": "attached"}},
+                {"type": "assistant", "uuid": "x", "message": {"content": [{"type": "text", "text": "new from the assistant"}]}}]
         cards = Path(self.tmp) / "cards"
         cards.mkdir()
         (cards / "c.md").write_text("card text")
         text = "\n".join(runner.written(rows, cards))
-        for new in ("card text", "new 0", "new 5", "new from the assistant", "attached"):
+        for new in ("card text", "new 0", "new 5", "attached"):
             self.assertIn(new, text)
-        for old in ("kept original", "preserved", "raw output"):
+        for old in ("kept original", "preserved", "raw output", "new from the assistant"):
             self.assertNotIn(old, text)
+        # Every compaction of the session is looked at, not only the latest one.
+        text = "\n".join(runner.written(rows + [boundary, msg("e", "from the second")], cards))
+        self.assertIn("new 5", text)
+        self.assertIn("from the second", text)
 
     def test_a_turn_is_read_from_the_stream(self):
         def turn(*events, timed_out=False):
@@ -876,6 +1072,12 @@ class WholeRun(Client):
         self.assertEqual(Simulated.calls, [])
         self.assertTrue((seed / "setup.json").exists())
 
+    def test_a_plugin_without_known_marks_is_refused_before_any_call(self):
+        other = plugin_dir(self.tmp, "unknown-plugin")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.main("--arms", "native,x", "--plugin", f"x={other}")
+        self.assertEqual(Simulated.calls, [])
+
     def test_a_setup_that_left_other_files_is_thrown_away(self):
         for litter in ("held", "notes", "cost"):
             with mock.patch.object(Simulated, "litter", litter):
@@ -933,6 +1135,36 @@ class Report(Case):
         self.assertEqual(self.line(t, "5"), "| 5 | 6/24 | 24/24 |")
         self.assertEqual(self.line(t, "1"), "| 1 | 1/4 | 4/4 |")
         self.assertIn("- flags kept with their final value: +75.0%", t)
+
+    def test_the_report_says_what_kind_of_comparison_it_is(self):
+        t = self.table([row(1, "native")])
+        self.assertIn("This compares products on one scenario, not summaries given the same input", t)
+        self.assertIn("typed while a turn was running", t)
+
+    def test_flags_not_reached_stand_apart(self):
+        def flags(**more):
+            return dict(dict(kept=1, final=4, outdated=0, invented=0, other=0, not_reached=3, by_compactions={"0": [1, 4]},
+                             by_position={"5": [1, 4]}), **more)
+        full = dict(kept=14, final=14, outdated=0, invented=0, other=0, not_reached=0, by_compactions={"5": [14, 14]},
+                    by_position={"5": [14, 14]})
+        t = self.table([row(1, "native", flags=flags()), row(1, "new", flags=full)])
+        self.assertIn("| flags kept, by compactions that happened after the remark | native | new |", t)
+        self.assertEqual(self.line(t, "flags never said before the run ended, a run"),
+                         "| flags never said before the run ended, a run | 3.0 | 0.0 |")
+        self.assertEqual(self.line(t, "0"), "| 0 | 1/4 | - |")
+        self.assertEqual(self.line(t, "5"), "| 5 | - | 14/14 |")
+        # Records made before this was counted say where the scenario had put the remark.
+        self.assertIn("| flags kept, by scheduled compactions after the remark | native |", self.table([row(1, "native")]))
+
+    def test_required_values_have_a_table_of_their_own(self):
+        def compacted(team, flags, fallback=False):
+            return {"ms": 1, "cost": 0.1, "fallback": fallback, "leaks": {}, "present": {"facts": {"team": team}, "flags": flags}}
+        t = self.table([row(1, "full"), row(1, "new", compactions=[compacted(True, [3, 4]), compacted(False, [1, 4], True)])])
+        self.assertIn("| required values in what a compaction installed or in the card it wrote | full | new |", t)
+        self.assertEqual(self.line(t, "team"), "| team | - | 1/2 |")
+        self.assertEqual(self.line(t, "flag values in force"), "| flag values in force | - | 4/8 |")
+        self.assertEqual(self.line(t, "compactions that used the built-in summary instead"),
+                         "| compactions that used the built-in summary instead | - | 1 / 2 |")
 
     def test_the_truth_group_says_what_it_checks(self):
         t = self.table([row(1, "native", TRUTH)])
