@@ -39,8 +39,9 @@ type Memory = {
   whole: Map<string, string>; mine?: { log: Log; version: number } | undefined; pending: Change[]; open: Set<Row[]>; count: number; queue: Promise<unknown>;
 };
 
-// The user log as the card has it: which of the messages are whole in it, by place, and on which lines each stands, by number.
-type LogSection = { text: string; inCard: ReadonlySet<number>; lines: ReadonlyMap<number, readonly [number, number]> };
+// The user log as the card has it: by place, which of the messages are whole in it; by number, the first and the last line
+// of each, and how much of it stands there.
+type LogSection = { text: string; inCard: ReadonlySet<number>; lines: ReadonlyMap<number, readonly [number, number, number]> };
 
 // The card as it was written. `limit` is how many of its lines come before the part that a resumed session has anyway.
 type Card = { path: string; limit: number; lines: LogSection["lines"]; hasSteps: boolean; hasPlan: boolean };
@@ -561,7 +562,7 @@ async function conversationSection(
 // compacted conversation has. `own` has its secrets masked already, so the lines counted here are those of the file.
 function logSection(own: readonly Entry[], gone: number, hasCards: boolean): LogSection {
   const entries = numbered(own, fitted(own, CARD_LOG_CHARS), gone);
-  const lines = new Map<number, readonly [number, number]>();
+  const lines = new Map<number, readonly [number, number, number]>();
   if (!entries.length) return { text: "", inCard: new Set(), lines };
   const left = own.length - entries.length;
   let text = LOG_HEADING + "\n" +
@@ -574,7 +575,7 @@ function logSection(own: readonly Entry[], gone: number, hasCards: boolean): Log
   for (const { e, n } of entries) {
     const entry = `${header(e, n)}\n${fence(body(e))}`;
     const length = entry.split("\n").length;
-    lines.set(n, [line + 2, line + 1 + length]);
+    lines.set(n, [line + 2, line + 1 + length, body(e).length]);
     text += "\n\n" + entry;
     line += 1 + length;
   }
@@ -708,7 +709,7 @@ async function saveHandoff(
   const limit = first.split("\n").length;
   return {
     path, limit: main && rest ? limit : 0, hasSteps: has("Next steps"), hasPlan: has("Plan"),
-    lines: new Map([...log.lines].map(([n, [from, to]]) => [n, [limit + 1 + from, limit + 1 + to]])),
+    lines: new Map([...log.lines].map(([n, [from, to, chars]]) => [n, [limit + 1 + from, limit + 1 + to, chars]])),
   };
 }
 
@@ -756,23 +757,28 @@ async function hostLabel($: Engine): Promise<string> {
 }
 
 // The person asked for a manual compaction between two prompts: what comes next is theirs to say. Any other one falls
-// into the middle of the work, which goes on. `lacks` are the messages that the log after the summary leaves out or shows
-// with their middle cut, and the card has whole.
-function pointer(card: Card, trigger: string, censusCommand: string, running: number, isRepeated: boolean, lacks: readonly number[]): string {
+// into the middle of the work, which goes on. The log after the summary leaves messages out or shows them with their
+// middle cut: the lines that have those whole, or more of them, are named.
+function pointer(card: Card, trigger: string, censusCommand: string, running: number, isRepeated: boolean, log?: Rendered): string {
   const check = censusCommand ? "(run `" + censusCommand + "`)" : "(git status, running processes)";
   const go = card.hasSteps ? 'carry on from its "Next steps"' : 'carry on from the user\'s requests in its "User log" and the agent\'s last messages in it';
-  const lines = spans(lacks).map(([a, b]) => `${card.lines.get(a)?.[0]}-${card.lines.get(b)?.[1]}`);
-  const what = `message${lacks.length > 1 ? "s" : ""} ${ranges(lacks)} of the user log`;
-  const isWhole = lacks.length > 1 ? "are whole only there" : "is whole only there";
+  const lacks = log?.lacks || [];
+  const more = [...(log?.short || [])].filter(([n, chars]) => (card.lines.get(n)?.[2] || 0) > chars).map(([n]) => n);
+  const at = (ns: readonly number[]) => "lines " + listed(spans(ns).map(([a, b]) => `${card.lines.get(a)?.[0]}-${card.lines.get(b)?.[1]}`));
+  const named = (ns: readonly number[]) => `message${ns.length > 1 ? "s" : ""} ${ranges(ns)} of the user log`;
+  const places = [
+    lacks.length ? `${at(lacks)}: ${named(lacks)} ${lacks.length > 1 ? "are" : "is"} whole only there` : "",
+    more.length ? `${at(more)}: more of ${named(more)} than follows here, though not all of it` : "",
+  ].filter(Boolean).join("; ");
   return POINTER_PREFIX + card.path + ". " +
     (trigger === "manual"
       ? `When the work goes on, start from it: read that file, check it against the actual state ${check}, then ${go}. ` +
         "The user's next message comes first. "
       : `Continue the work from it: read that file first, check it against the actual state ${check}, then ${go}. `) +
     (isRepeated && card.limit
-      ? `Read its first ${card.limit} lines (Read with limit ${card.limit})` + (lacks.length ? `, and lines ${listed(lines)}: ${what} ${isWhole}. ` : ". ") +
+      ? `Read its first ${card.limit} lines (Read with limit ${card.limit})` + (places ? `, and ${places}. ` : ". ") +
         "The rest of the file repeats messages that follow this summary. "
-      : lacks.length ? `Of the user log, lines ${listed(lines)} matter most: ${what} ${isWhole}. ` : "") +
+      : places ? `Of the user log, these matter most: ${places}. ` : "") +
     "The card is a hypothesis; the machine is the truth. " +
     (card.hasPlan ? "Its \"Plan\" lists every part of the user's standing request with its state: finish all open parts, not only the next one." : "") +
     (running ? ` ${running} subagent(s) or workflow run(s) were running at compaction: they keep running and report back with a task notification; ` +
@@ -1134,7 +1140,7 @@ async function resumed($: Engine, e: Input, settings: Settings, memory: Memory, 
     }) : undefined;
     return carry(now, before, outcome, log?.text || "");
   });
-  const point = card ? pointer(card, e.trigger, settings.censusCommand, made.running, Boolean(summary), log?.lacks || []) : "";
+  const point = card ? pointer(card, e.trigger, settings.censusCommand, made.running, Boolean(summary), log) : "";
   if (!summary) return [...messages.slice(0, next), ...(log ? [message(log.text)] : []), ...(point ? [message(point)] : []), ...rest];
   const text = SUMMARY_PREFIX + " The summary below covers the earlier portion of the conversation.\n\nSummary:\n" + summary +
     (point ? "\n\n" + point : "") +

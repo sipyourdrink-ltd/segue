@@ -724,8 +724,11 @@ export function spans(numbers: readonly number[]): [number, number][] {
 export const listed = (parts: readonly string[]): string => [parts.slice(0, -1).join(", "), parts[parts.length - 1]].filter(Boolean).join(" and ");
 export const ranges = (numbers: readonly number[]): string => listed(spans(numbers).map(([a, b]) => (a === b ? `${a}` : `${a} to ${b}`)));
 
-/** The log of a compacted conversation. `lacks` are the numbers of the messages that the card has whole and this has not. */
-export type Rendered = { text: string; lacks: number[] };
+/**
+ * The log of a compacted conversation. `lacks` are the numbers of the messages that the card has whole and this has not,
+ * `short` says how much this has of those that no card has whole.
+ */
+export type Rendered = { text: string; lacks: number[]; short: ReadonlyMap<number, number> };
 
 /**
  * The log as the compacted conversation carries it. `texts` is all of it, the last `late` of them sent while the
@@ -744,16 +747,21 @@ export function render(
   const kept = fitted(texts.map((e, i) => (isBelow(i) ? { ...uncut(e), text: "" } : e)), LOG_CHARS, cardOf);
   const left = texts.length - kept.length;
   const lacks: number[] = [];
+  const earlier: number[] = [];
   const lost: number[] = [];
-  for (let i = 1; i <= left; i++) (cardOf(i) ? lacks : lost).push(i + gone + 1);
+  for (let i = 1; i <= left; i++) (cardOf(i) ? lacks : texts[i]!.card ? earlier : lost).push(i + gone + 1);
+  const short = new Map(lost.map(n => [n, 0]));
+  const before = `the cards before ${card || "this compaction"}`;
   const where = [
-    gone && `${gone > 1 ? `2 to ${gone + 1}` : 2} in ${hasCards ? `the cards before ${card || "this compaction"}` : "no card"}`,
+    gone && `${gone > 1 ? `2 to ${gone + 1}` : 2} in ${hasCards ? before : "no card"}`,
+    earlier.length && `${ranges(earlier)} in ${before}`,
     lost.length && `${ranges(lost)} whole in no card`,
     lacks.length && `${ranges(lacks)} in ${card}`,
   ].filter(Boolean).join("; ");
   const entries = numbered(texts, kept, gone).map(({ e, i, n }) => {
     if (isBelow(i)) return header(e, n, "", true);
     if (e.tail !== undefined && texts[i]!.tail === undefined && cardOf(i)) lacks.push(n);
+    else if (e.tail !== undefined && !e.card) short.set(n, body(e).length);
     const when = i < texts.length - late ? "" : e.isShown || e.isUnplaced ? LATE : SENT;
     return `${header(e, n, when)}\n${body(e)}`;
   });
@@ -767,6 +775,7 @@ export function render(
       (where ? ` Messages that no longer fit here: ${where}.` : "") +
       "\n\n" + entries.join("\n\n"),
     lacks,
+    short,
   };
 }
 

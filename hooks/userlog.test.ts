@@ -565,6 +565,10 @@ test("the log does not send the reader to a card that has nothing of what is mis
   expect(render([entry("one")], nobody, { gone: 1 }).text).toContain(" Messages that no longer fit here: 2 in no card.");
   expect(render([entry("one")], nobody, { gone: 3, hasCards: true }).text).toContain(" Messages that no longer fit here: 2 to 4 in the cards before this compaction.");
   expect(render([entry("one")], nobody).text).not.toContain("no longer fit here");
+  // The record has only the ends of a page, and knows the card that has all of it.
+  const page = fitted([entry("0123456789".repeat(5_000))], 2_000, () => "/cards/1.md");
+  const later = render([own[0]!, ...page, ...own.slice(1)], nobody, { card: "/cards/2.md", hasCards: true });
+  expect(later.text).toMatch(/ Messages that no longer fit here: 2 in the cards before \/cards\/2\.md; 3 to \d+ whole in no card\./);
   expect([ranges([4]), ranges([5, 4]), ranges([2, 3, 4, 9, 12, 13])]).toEqual(["4", "4 to 5", "2 to 4, 9 and 12 to 13"]);
 });
 
@@ -589,6 +593,19 @@ test("the log names the cut messages that the card has whole", () => {
   const { text, lacks } = render([page("a"), entry("a rule"), page("b")], nobody, { card: "/cards/1.md", inCard: new Set([0, 1]) });
   expect(lacks).toEqual([1]);
   expect(text.split("whole in /cards/1.md").length).toBe(2);
+});
+
+test("of the messages that no card has whole the log says how much it has", () => {
+  const page = (c: string) => entry(`${c}-START ${c.repeat(20_000)} ${c}-END`);
+  // The third is whole in an earlier card, which its own entry names.
+  const older = fitted([page("c")], 15_000, () => "/cards/1.md");
+  const { text, lacks, short } = render([page("a"), page("b"), ...older], nobody, { card: "/cards/2.md", inCard: new Set([0]) });
+  expect(lacks).toEqual([1]);
+  expect([...short.keys()]).toEqual([2]);
+  expect(short.get(2)).toBe(text.split("\n\n[2] ")[1]!.split("\n\n[3] ")[0]!.split("\n").slice(1).join("\n").length);
+  // One that does not fit at all is there with nothing.
+  const many = render(Array.from({ length: 900 }, (_, i) => entry(`Message number ${i} is a line of about sixty characters, ok.`)), nobody);
+  expect([many.short.get(1), many.short.get(2), many.short.get(900)]).toEqual([undefined, 0, undefined]);
 });
 
 test("a cut leaves both ends and never half a character", () => {

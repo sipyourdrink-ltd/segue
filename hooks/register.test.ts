@@ -903,7 +903,23 @@ check("a long message typed during a turn, which a resume finds only in the reco
   const r = await compact($, talk);
   for (const text of [logOf(r), seen.cards[0].text]) expect(text).toContain(`[2] (${page.length} chars, the middle is cut · id `);
   expect(pointerOf(r)).not.toContain("whole only there");
+  expect(moreAt(r, seen.cards[0].text, 2)).toContain("and find the cause.");
 });
+
+// The lines of the card that, by the pointer, have more of a message than the log.
+const moreAt = (r: Got, card: string, n: number): string => {
+  const at = pointerOf(r).match(new RegExp(`lines (\\d+)-(\\d+): more of message ${n} of the user log than follows here, though not all of it\\.`));
+  return at ? card.split("\n").slice(Number(at[1]) - 1, Number(at[2])).join("\n") : "";
+};
+
+check("messages that the card has no room for either are not said to be there", async ($, on) => {
+  const seen = world(on);
+  const said = Array.from({ length: 1500 }, (_, i) => user(`Message ${i + 1} is a line of about a hundred characters, and there are too many of them for the card, too.`));
+  const r = await compact($, [...said, agent("Done.")]);
+  const last = Number(seen.cards[0].text.match(/ Messages 2 to (\d+) did not fit here\./)?.[1]);
+  expect(logOf(r)).toContain(` 2 to ${last} whole in no card; ${last + 1} to `);
+  expect(pointerOf(r)).toMatch(new RegExp(`, and lines \\d+-\\d+: messages ${last + 1} to \\d+ of the user log are whole only there\\. The rest `));
+}, 30_000);
 
 // In an answer that comes in time, what it says of the log is a line of the card.
 const wholeAt = (r: Got, card: string): string => {
@@ -934,13 +950,16 @@ check("a pasted page is cut in the middle in the context and whole in the card, 
   expect(pointerOf(third)).not.toContain("is whole only there");
 });
 
-check("a message too long for the card too is not said to be whole there", async ($, on) => {
+check("a message too long for the card too is not said to be whole there, and the pointer says where there is more of it", async ($, on) => {
   const seen = world(on);
   const page = `START ${"0123456789".repeat(23_000)} END`;
   const r = await compact($, await talked($, seen, [user(page), agent("Reading it."), user(RULE), agent("Noted.")]));
   expect(logOf(r)).toContain(`[1] (${page.length} chars, the middle is cut · id `);
   expect(seen.cards[0].text).toContain(`[1] (${page.length} chars, the middle is cut · id `);
   expect(pointerOf(r)).not.toContain("is whole only there");
+  const more = moreAt(r, seen.cards[0].text, 1);
+  expect(more.startsWith(`[1] (${page.length} chars, `) && more.endsWith(" END\n```")).toBe(true);
+  expect(more.length > 190_000).toBe(true);
 });
 
 test("the last prompt stays by identity and is named in the log, not repeated", async ($, on) => {
