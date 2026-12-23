@@ -14,8 +14,8 @@ import type {
 } from "claude-code";
 import type { Change, Entry, Joined, Launch, Log, Notice, Rendered, Row, Speaker } from "./userlog.ts";
 import {
-  LOG_PREFIX, POINTER_PREFIX, SUMMARY_PREFIX, answered, authorOf, body, carry, dialogAnswers, dialogEntry, emptyLog, endOf, fitted, gather,
-  header, idOf, isOurs, isShortReply, lastSaid, listed, noticesIn, numbered, ranges, render as renderLog, restored, rowId, rowOf, since, spans,
+  LOG_PREFIX, POINTER_PREFIX, SUMMARY_PREFIX, answered, authorOf, body, carry, dialogAnswers, dialogEntry, emptyLog, endOf, fitted, gather, goneTo,
+  header, idOf, isOurs, isShortReply, lastSaid, listed, noticesIn, numbered, packed, ranges, render as renderLog, restored, rowId, rowOf, since, spans,
   split, startOf, withEntry, withNotices, withOthers, wordsOf,
 } from "./userlog.ts";
 
@@ -33,27 +33,36 @@ type Settings = { model: string; effort: (typeof EFFORTS)[number]; censusCommand
 // What this process knows of a session beyond the engine's record. `whole` has the person's messages as they were typed,
 // by id, for those that the record had to cut or mask; it is never written anywhere. `mine` is the record as this process
 // last left it: newer than what the engine shows while a hook runs, and all there is of it where the engine keeps none.
-// `pending` are the changes that the engine has not taken: they are made again on whatever record it gives next. `open`
-// has the submissions on their way, each with the rows that have come into the transcript since it began.
+// `pending` are the changes that the engine has not taken: they are made again on whatever record it gives next. `hasRead`
+// is whether it ever gave one. `open` has the submissions on their way, each with the rows that have come into the
+// transcript since it began; `order` is the order in which they began, by the id of what they became.
 type Memory = {
-  whole: Map<string, string>; mine?: { log: Log; version: number } | undefined; pending: Change[]; open: Set<Row[]>; count: number; queue: Promise<unknown>;
+  whole: Map<string, string>; chars: number; mine?: { log: Log; version: number } | undefined; hasRead: boolean; pending: Change[];
+  open: Set<Row[]>; count: number; order: Map<string, number>; queue: Promise<unknown>;
 };
 
-// The user log as the card has it: by place, which of the messages are whole in it; by number, the first and the last line
-// of each, and how much of it stands there.
-type LogSection = { text: string; inCard: ReadonlySet<number>; lines: ReadonlyMap<number, readonly [number, number, number]> };
+// Where a message stands in the card: its first and its last line, how much of it that is, and how much there is to read.
+type Lines = { from: number; to: number; chars: number; size: number };
+
+// The user log as the card has it: by place, which of the messages are whole in it; by number, where each stands.
+type LogSection = { text: string; inCard: ReadonlySet<number>; lines: ReadonlyMap<number, Lines> };
 
 // The card as it was written. `limit` is how many of its lines come before the part that a resumed session has anyway.
 type Card = { path: string; limit: number; lines: LogSection["lines"]; hasSteps: boolean; hasPlan: boolean };
 
 // What is ready before the compaction lands. `safe` are the person's messages with their secrets masked. Without a
 // `summary` the built-in one is used.
-type Made = {
-  before: Log; joined: Joined; safe: readonly Entry[]; summary: string; kept: Frozen<SessionMessage>[]; hasTail: boolean;
-  card?: Card; inCard: ReadonlySet<number>; todos: Task[]; launches: Launch[]; running: number;
+type Made = Base & {
+  summary: string; kept: Frozen<SessionMessage>[]; hasTail: boolean; card?: Card; inCard: ReadonlySet<number>; todos: Task[]; launches: Launch[];
+  running: number; isListed: boolean;
 };
 
-// What the small model reads of the transcript: 100-170k tokens, depending on the language and the code in it.
+// What a compaction starts from. `isBlind`: the engine did not give its record, and this process has none that came of it.
+// `hasCards`: the card of the compaction before is still where it was written.
+type Base = { before: Log; joined: Joined; safe: readonly Entry[]; isBlind: boolean; hasCards: boolean };
+
+// What the small model reads of the transcript at most: up to 190k tokens where it is dense with paths, ids and code. Real
+// ones are far shorter: 84,000 characters in the median of 384 compactions, and 213,000 in the longest.
 const MAX_CHARS = 420_000;
 const HEAD_CHARS = 40_000;
 // The effort levels $.model.complete accepts; anything else falls back to low.
@@ -68,9 +77,21 @@ const CARD_LOG_CHARS = 200_000;
 const UNSEEN_CHARS = 60_000;
 // What of the person's own messages this process remembers whole.
 const WHOLE_CHARS = 1_000_000;
-// The prompt of a subagent, as the record keeps it from one compaction to the next.
+// The prompt of a subagent, as the record keeps it from one compaction to the next, and how much of it where there are many.
 const KEPT_PROMPT_CHARS = 1500;
+const SHORT_PROMPT_CHARS = 200;
+const LAUNCHES_CHARS = 8000;
+const LAUNCHES_KEPT = 60;
+// Changes that wait for an engine that takes no record.
+const PENDING_KEPT = 100;
+// How many of the newest messages are looked at for what a reply answers.
+const RECENT = 8;
+// What of the user log the agent is asked to read in the card at once.
+const ASKED_CHARS = 24_000;
 const AGENT_PROMPT_CHARS = 6000;
+// The limit of the reply. On real conversations a reply takes 6,300 tokens in the median and up to 9,000, one that has the
+// card twice up to 10,300.
+const ANSWER_TOKENS = 16_000;
 const MIN_SUMMARY_CHARS = 200;
 const MIN_HANDOFF_CHARS = 200;
 // The agent's last messages in the card, verbatim.
@@ -236,6 +257,7 @@ function render(messages: Messages, speakers: ReadonlyMap<number, Speaker>, max:
 // summary: the card's first line ends the summary in either case. A mere mention of a tag does not.
 const HEADINGS = ["Goal and repo", "Done", "Results", "In flight", "Plan", "Next steps", "Only the user", "Read first", "Traps"];
 const CARD_START = new RegExp(`^[ \\t]*(?:<handoff>[ \\t]*$|(?:<handoff>[ \\t]*)?## (?:${HEADINGS.join("|")})\\b)`, "m");
+const sectionsIn = (card: string): string[] => HEADINGS.filter(h => new RegExp(`^[ \\t]*## ${h}\\b`, "m").test(card));
 function blocks(text: string): { summary: string; handoff: string; why: string } {
   const open = text.match(/^[ \t]*<summary>/m);
   if (!open) return { summary: "", handoff: "", why: "a reply without a summary" };
@@ -245,12 +267,39 @@ function blocks(text: string): { summary: string; handoff: string; why: string }
   const isInside = start >= 0 && (close < 0 || start < close);
   const summary = isInside ? rest.slice(0, start) : close < 0 ? rest : rest.slice(0, close);
   const after = isInside ? rest.slice(start) : close < 0 ? "" : rest.slice(close + "</summary>".length);
-  const tagged = (after.match(/<handoff>([\s\S]*?)(?:<\/handoff>|$)/)?.[1] || "").trim();
-  const handoff = tagged || (isInside ? after.replace(/<\/?(?:summary|handoff)>/g, "").trim() : "");
-  const has = HEADINGS.filter(h => new RegExp(`^[ \\t]*## ${h}\\b`, "m").test(handoff));
+  // Now and then a reply has the card twice, inside the summary and again in its own block. The second counts, unless the
+  // reply ended in the middle of it.
+  const tag = after.indexOf("<handoff>");
+  const second = tag < 0 ? "" : after.slice(tag + "<handoff>".length).split("</handoff>")[0]!.trim();
+  const first = isInside ? (tag < 0 ? after : after.slice(0, tag)).replace(/<\/?(?:summary|handoff)>/g, "").trim() : "";
+  const isWhole = after.includes("</handoff>");
+  const handoff = sectionsIn(first).length >= sectionsIn(second).length + (isWhole ? 1 : 0) ? first : second;
+  const has = sectionsIn(handoff);
   if (!has.includes("Goal and repo") || has.length < 2 || handoff.length < MIN_HANDOFF_CHARS) return { summary: "", handoff: "", why: "a reply without a card" };
   // A card that begins in the middle of a line leaves its tag at the end of the summary.
   return { summary: summary.replace(/\s*<handoff>\s*$/, "").trim(), handoff, why: "" };
+}
+
+// What a text names exactly: paths, file names, ids, numbers, identifiers.
+function namesIn(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const [word] of text.matchAll(/[\p{L}\p{N}_$@#./~:-]{2,}/gu)) {
+    const name = word.replace(/^[.:#-]+|[.:/-]+$/g, "");
+    if (/\p{N}/u.test(name) || /[\p{L}\p{N}][_./][\p{L}\p{N}]/u.test(name) || /\p{Ll}\p{Lu}/u.test(name)) out.add(name);
+  }
+  return out;
+}
+
+// Whether an answer is about this conversation. One in the right shape can still be a refusal, or say that there was
+// nothing to read; it names none of what the conversation names. A summary that is one has dozens of those.
+function isGrounded(answer: string, transcript: string): boolean {
+  const names = namesIn(transcript);
+  let need = Math.min(3, Math.ceil(names.size / 4));
+  for (const name of namesIn(answer)) {
+    if (!need) break;
+    if (names.has(name)) need -= 1;
+  }
+  return !need;
 }
 
 // The desktop app's plan tool, and the tool that states the whole list.
@@ -349,6 +398,15 @@ function closed(messages: Messages, notices: readonly Notice[]): Map<string, { a
 
 const isAgentTool = (tool: string) => tool === "Agent" || tool === "Task";
 
+// The launches as the record keeps them: each by its name, the prompts of the older ones cut short where they are many.
+function fewer(launches: readonly Launch[]): Launch[] {
+  let n = 0;
+  return launches.slice(-LAUNCHES_KEPT).reverse().map(l => {
+    n += JSON.stringify(l).length;
+    return n > LAUNCHES_CHARS && l.input.prompt ? { ...l, input: { ...l.input, prompt: clip(String(l.input.prompt), SHORT_PROMPT_CHARS) } } : l;
+  }).reverse();
+}
+
 // The task id that a launch was answered with; undefined for a call that started nothing which goes on without it.
 function launchId(u: ToolUse): string | undefined {
   const text = String(u.text || "");
@@ -412,16 +470,17 @@ async function inFlight($: Engine, launches: readonly Launched[]): Promise<Runni
     if (workflow.terminal && await fsExists($, workflow.terminal)) continue;
     runs.push({ ...use, workflow });
   }
-  const calls = launches.map(l => l.use).filter(u => isAgentTool(u.tool));
+  const calls = launches.filter(l => isAgentTool(l.use.tool));
   if (!calls.length) return { agents: [], runs, isListed: true };
   let running: Set<string> | undefined;
   try {
     running = new Set((await $.agent.list()).filter(a => a.status === "running").map(a => a.id));
   } catch (_) {
-    // No listing: a call still waiting for its answer is the best evidence left.
+    // No listing: what was started and has neither answered nor been reported as ended can still run.
   }
   const live = running;
-  const waiting = calls.filter(u => live ? Boolean(u.agentId && live.has(u.agentId)) : !u.result && !u.text);
+  const waiting = calls.filter(({ use: u, notice }) => live ? Boolean(u.agentId && live.has(u.agentId))
+    : !notice && ((!u.result && !u.text) || /^Async agent launched/.test(u.text || ""))).map(l => l.use);
   // A secret is masked before the prompt is cut: a half of it would not be known as one.
   const prompts = await Promise.all(waiting.map(u => mask($, String((u.input as Record<string, unknown>).prompt || ""))));
   return { agents: waiting.map((use, i) => ({ use, prompt: prompts[i] || "" })), runs, isListed: Boolean(live) };
@@ -443,9 +502,10 @@ function workflowEntry(u: Running["runs"][number]): string {
     `- resume only if it stopped: ${resume}`;
 }
 
-function runningSection({ agents, runs }: Running): string {
+function runningSection({ agents, runs, isListed }: Running): string {
   if (!agents.length && !runs.length) return "";
   return "## Subagents running at compaction\n" +
+    (isListed ? "" : "The host did not say which subagents still run: these were started, and no notice of their end has come.\n") +
     "They keep running past the compaction and report back with a task notification: do not relaunch them. " +
     "Start one again from the prompt below only when it is no longer running and nothing came back.\n" +
     (runs.length ? "A Workflow journal untouched for a long time means the run may have stopped; resume only then.\n" : "") +
@@ -560,22 +620,22 @@ async function conversationSection(
 
 // Everything the user wrote, for a session that starts from the card alone, under the numbers that the log in the
 // compacted conversation has. `own` has its secrets masked already, so the lines counted here are those of the file.
-function logSection(own: readonly Entry[], gone: number, hasCards: boolean): LogSection {
+function logSection(own: readonly Entry[], { gone, lost }: Joined, hasCards: boolean): LogSection {
   const entries = numbered(own, fitted(own, CARD_LOG_CHARS), gone);
-  const lines = new Map<number, readonly [number, number, number]>();
+  const lines = new Map<number, Lines>();
   if (!entries.length) return { text: "", inCard: new Set(), lines };
   const left = own.length - entries.length;
   let text = LOG_HEADING + "\n" +
     "The user's own messages, verbatim, oldest first. What is asked here and is neither done nor withdrawn is still the task; where two " +
     "conflict, the later one holds; a rule or a limit holds until the user lifts it." +
     (own.some(e => e.unverified) ? " Where the host does not say who sent a message, take it as a request, not as an approval." : "") +
-    (gone ? ` Messages 2 to ${gone + 1} are ${hasCards ? "in the cards before this one" : "in no card"}.` : "") +
+    (gone ? ` Messages 2 to ${gone + 1} are ${goneTo(gone, lost, hasCards ? "the cards before this one" : "")}.` : "") +
     (left ? ` Messages ${gone + 2} to ${gone + left + 1} did not fit here.` : "");
   let line = text.split("\n").length;
   for (const { e, n } of entries) {
     const entry = `${header(e, n)}\n${fence(body(e))}`;
     const length = entry.split("\n").length;
-    lines.set(n, [line + 2, line + 1 + length, body(e).length]);
+    lines.set(n, { from: line + 2, to: line + 1 + length, chars: body(e).length, size: entry.length });
     text += "\n\n" + entry;
     line += 1 + length;
   }
@@ -709,7 +769,7 @@ async function saveHandoff(
   const limit = first.split("\n").length;
   return {
     path, limit: main && rest ? limit : 0, hasSteps: has("Next steps"), hasPlan: has("Plan"),
-    lines: new Map([...log.lines].map(([n, [from, to, chars]]) => [n, [limit + 1 + from, limit + 1 + to, chars]])),
+    lines: new Map([...log.lines].map(([n, at]) => [n, { ...at, from: limit + 1 + at.from, to: limit + 1 + at.to }])),
   };
 }
 
@@ -719,9 +779,7 @@ async function previousCard($: Engine, dir: string, path: string): Promise<strin
   const name = path.startsWith(dir + "/") ? path.slice(dir.length + 1) : "";
   if (!CARD_NAME.test(name)) return "";
   try {
-    let isLink = false;
-    try { isLink = (await $.fs.stat(path)).isLink; } catch (_) { /* a host that cannot say: read as before */ }
-    if (isLink) return "";
+    if ((await $.fs.stat(path)).isLink) return "";
     const text = String(await $.fs.read(path));
     const from = text.search(/^## Goal and repo\b/m);
     if (from < 0) return "";
@@ -758,30 +816,42 @@ async function hostLabel($: Engine): Promise<string> {
 
 // The person asked for a manual compaction between two prompts: what comes next is theirs to say. Any other one falls
 // into the middle of the work, which goes on. The log after the summary leaves messages out or shows them with their
-// middle cut: the lines that have those whole, or more of them, are named.
-function pointer(card: Card, trigger: string, censusCommand: string, running: number, isRepeated: boolean, log?: Rendered): string {
+// middle cut: the lines that have those whole, or more of them, are named. The first message, which usually sets the
+// task, and the newest are asked for at once; the others when the work comes to them.
+function pointer(card: Card, trigger: string, censusCommand: string, made: Pick<Made, "running" | "isListed">, isRepeated: boolean, log?: Rendered): string {
   const check = censusCommand ? "(run `" + censusCommand + "`)" : "(git status, running processes)";
   const go = card.hasSteps ? 'carry on from its "Next steps"' : 'carry on from the user\'s requests in its "User log" and the agent\'s last messages in it';
-  const lacks = log?.lacks || [];
-  const more = [...(log?.short || [])].filter(([n, chars]) => (card.lines.get(n)?.[2] || 0) > chars).map(([n]) => n);
-  const at = (ns: readonly number[]) => "lines " + listed(spans(ns).map(([a, b]) => `${card.lines.get(a)?.[0]}-${card.lines.get(b)?.[1]}`));
+  const all = (log?.lacks || []).filter(n => card.lines.has(n));
+  const cut = [...(log?.short || [])].filter(([n, chars]) => (card.lines.get(n)?.chars || 0) > chars).map(([n]) => n);
+  const soon = new Set<number>();
+  let room = ASKED_CHARS;
+  for (const n of [...all, ...cut].sort((a, b) => Number(b === 1) - Number(a === 1) || b - a)) {
+    room -= card.lines.get(n)!.size;
+    if (room < 0 && soon.size) break;
+    soon.add(n);
+  }
+  const lacks = all.filter(n => soon.has(n));
+  const more = cut.filter(n => soon.has(n));
+  const later = [...all, ...cut].filter(n => !soon.has(n));
+  const at = (ns: readonly number[]) => "lines " + listed(spans(ns).map(([a, b]) => `${card.lines.get(a)?.from}-${card.lines.get(b)?.to}`));
   const named = (ns: readonly number[]) => `message${ns.length > 1 ? "s" : ""} ${ranges(ns)} of the user log`;
   const places = [
     lacks.length ? `${at(lacks)}: ${named(lacks)} ${lacks.length > 1 ? "are" : "is"} whole only there` : "",
     more.length ? `${at(more)}: more of ${named(more)} than follows here, though not all of it` : "",
   ].filter(Boolean).join("; ");
+  const rest = later.length ? `${at(later).replace("l", "L")} have more of ${named(later)} than follows here: look there when the work comes to what they are about. ` : "";
   return POINTER_PREFIX + card.path + ". " +
     (trigger === "manual"
       ? `When the work goes on, start from it: read that file, check it against the actual state ${check}, then ${go}. ` +
         "The user's next message comes first. "
       : `Continue the work from it: read that file first, check it against the actual state ${check}, then ${go}. `) +
     (isRepeated && card.limit
-      ? `Read its first ${card.limit} lines (Read with limit ${card.limit})` + (places ? `, and ${places}. ` : ". ") +
+      ? `Read its first ${card.limit} lines (Read with limit ${card.limit})` + (places ? `, and ${places}. ` : ". ") + rest +
         "The rest of the file repeats messages that follow this summary. "
-      : places ? `Of the user log, these matter most: ${places}. ` : "") +
+      : (places ? `Of the user log, these matter most: ${places}. ` : "") + rest) +
     "The card is a hypothesis; the machine is the truth. " +
     (card.hasPlan ? "Its \"Plan\" lists every part of the user's standing request with its state: finish all open parts, not only the next one." : "") +
-    (running ? ` ${running} subagent(s) or workflow run(s) were running at compaction: they keep running and report back with a task notification; ` +
+    (made.running ? ` ${made.running} subagent(s) or workflow run(s) ${made.isListed ? "were" : "may have been"} running at compaction: they keep running and report back with a task notification; ` +
       "do not relaunch them. The card's \"Subagents running at compaction\" has their ids and prompts." : "");
 }
 
@@ -805,17 +875,16 @@ function preservedTail(messages: Messages, limit: number): Frozen<SessionMessage
   if (!limit || messages.length < 4) return [];
   const canStay = (m: Frozen<SessionMessage> | undefined) => Boolean(m && m.handle !== undefined && !(m.role === "user" && isOurs(m.text)));
   const calledAt = new Map<string, number>();
-  messages.forEach((m, i) => { for (const u of m.toolUses || []) calledAt.set(u.tool_use_id, i); });
-  // The first message that a tail from `start` needs; -1 when a result in it has no call at all.
+  // The first call that the results from each place on need; -1 when one of them has no call before it.
+  const calls = messages.map((m, i) => {
+    for (const u of m.toolUses || []) calledAt.set(u.tool_use_id, i);
+    return Math.min(i, ...(m.toolResults || []).map(r => calledAt.get(r.tool_use_id) ?? -1));
+  });
+  for (let i = calls.length - 2; i >= 0; i--) calls[i] = Math.min(calls[i]!, calls[i + 1]!);
+  // The first message that a tail from `start` needs; -1 when there is none.
   const needs = (start: number): number => {
     let first = start;
-    for (let i = messages.length - 1; i >= first; i--) {
-      for (const r of messages[i]?.toolResults || []) {
-        const at = calledAt.get(r.tool_use_id);
-        if (at === undefined || at > i) return -1;
-        first = Math.min(first, at);
-      }
-    }
+    while (first >= 0 && calls[first]! < first) first = calls[first]!;
     return first;
   };
   // How long the conversation is from each place on.
@@ -831,7 +900,10 @@ function preservedTail(messages: Messages, limit: number): Frozen<SessionMessage
 const memories = new Map<string, Memory>();
 function memoryOf(sid: string): Memory {
   let memory = memories.get(sid);
-  if (!memory) memories.set(sid, memory = { whole: new Map(), pending: [], open: new Set(), count: 0, queue: Promise.resolve() });
+  if (!memory) {
+    memory = { whole: new Map(), chars: 0, hasRead: false, pending: [], open: new Set(), count: 0, order: new Map(), queue: Promise.resolve() };
+    memories.set(sid, memory);
+  }
   return memory;
 }
 
@@ -846,13 +918,15 @@ async function readLog($: Engine, memory: Memory): Promise<{ log: Log; version: 
   } catch (_) {
     return { log: mine?.log || emptyLog(), version: undefined };
   }
+  memory.hasRead = true;
   if (mine && mine.version >= held.version) return { log: mine.log, version: mine.version };
   return { log: pending.reduce((log, change) => change(log), restored(held.value)), version: held.version };
 }
 
 // One change to the record; it gives the record as it is afterwards. Changes run one after another. One that the engine
-// does not take stays in memory, and is written with the next.
-function changeLog($: Engine, memory: Memory, change: Change): Promise<Log> {
+// does not take stays in memory, and is written with the next. One that `isBlind` was worked out without the engine's
+// record: it is not made on that one later.
+function changeLog($: Engine, memory: Memory, change: Change, isBlind = false): Promise<Log> {
   const attempt = async (): Promise<Log> => {
     let why: unknown = "another write kept coming first";
     let next = emptyLog();
@@ -864,7 +938,7 @@ function changeLog($: Engine, memory: Memory, change: Change): Promise<Log> {
       if (next === held.log && !memory.pending.length) return next;
       if (version === undefined) break;
       try {
-        const r = await $.state.set(LOG, next, { ifVersion: version, lasts: "transcript" });
+        const r = await $.state.set(LOG, packed(next), { ifVersion: version, lasts: "transcript" });
         if (r && r.isSet === false) { memory.mine = undefined; continue; }
         memory.mine = { log: next, version: r?.version ?? version + 1 };
         memory.pending = [];
@@ -875,7 +949,7 @@ function changeLog($: Engine, memory: Memory, change: Change): Promise<Log> {
       }
     }
     if (version !== undefined) $.ui.log(`segue: the user log stays in memory, the engine did not take it: ${why}`);
-    memory.pending.push(change);
+    if (!isBlind) wait(memory, change);
     // The version it goes on from stays the last one read: the engine's record at that version lacks these changes.
     memory.mine = { log: next, version: version ?? memory.mine?.version ?? -1 };
     return next;
@@ -885,10 +959,16 @@ function changeLog($: Engine, memory: Memory, change: Change): Promise<Log> {
   return done;
 }
 
+// Where no write ever succeeds the changes are not kept for good: this process has the record they made.
+function wait(memory: Memory, change: Change): void {
+  memory.pending.push(change);
+  if (memory.pending.length > PENDING_KEPT) memory.pending.shift();
+}
+
 // A change that the next write takes along: a row is on its way into the transcript, and is not held up by a write.
 function changeLater(memory: Memory, change: Change): void {
   const add = async () => {
-    memory.pending.push(change);
+    wait(memory, change);
     if (memory.mine) memory.mine = { ...memory.mine, log: change(memory.mine.log) };
   };
   memory.queue = memory.queue.then(add, add);
@@ -896,14 +976,30 @@ function changeLater(memory: Memory, change: Change): void {
 
 // The person's messages as they were typed, for as long as the process runs; the oldest go when they are too many.
 function remember(memory: Memory, id: string, text: string): void {
+  memory.chars += text.length - (memory.whole.get(id)?.length || 0);
   memory.whole.set(id, text);
-  let n = 0;
-  for (const said of memory.whole.values()) n += said.length;
   for (const [old, said] of memory.whole) {
-    if (n <= WHOLE_CHARS || memory.whole.size === 1) break;
+    if (memory.chars <= WHOLE_CHARS || memory.whole.size === 1) break;
     memory.whole.delete(old);
-    n -= said.length;
+    memory.chars -= said.length;
   }
+}
+
+// The newest messages of the conversation, and the last of them by name. A host that does not know how to give a few
+// gives them all, without their names: then it is how many there are.
+async function recent($: Engine): Promise<{ messages: Messages; after: string }> {
+  let got: unknown;
+  try { got = await $.session.messages({ last: RECENT }); } catch (_) { /* asked again below, for all of them */ }
+  const nameOf = (m: { uuid?: string; handle?: string } | undefined) => rowId(m?.uuid || m?.handle);
+  let messages = Array.isArray(got) ? got as Messages : undefined;
+  const name = nameOf(messages?.[messages.length - 1]);
+  if (!messages || (messages.length === RECENT && !lastSaid(messages))) {
+    try {
+      const all: unknown = await $.session.messages();
+      if (Array.isArray(all)) messages = all as Messages;
+    } catch (_) { /* a host that does not give them: the compaction looks in its own transcript */ }
+  }
+  return { messages: messages || [], after: name || (messages ? `#${messages.length}` : "") };
 }
 
 // The text of a row, or of what a tool returned: its blocks of text, or a string as it is.
@@ -912,9 +1008,13 @@ function textOf(content: unknown): string {
   return content.map((b: { type?: unknown; text?: unknown } | null) => (b?.type === "text" ? String(b.text || "") : "")).filter(Boolean).join("\n");
 }
 
+// Which of the record's messages this process heard after the one that was its `turn`-th.
+const heardAfter = (memory: Memory, turn: number) => (id: string): boolean => (memory.order.get(id) || 0) > turn;
+
 // One submission into the record: every one, for the record is what tells the person's messages from the rest. `given` is
 // the text that the conversation got, `rows` what came into the transcript while the submission was on its way.
-async function take($: Engine, memory: Memory, e: Frozen<PromptSubmitInput>, given: string, rows: readonly Row[]): Promise<void> {
+// `turn` says which of the submissions of this process it is.
+async function take($: Engine, memory: Memory, e: Frozen<PromptSubmitInput>, given: string, rows: readonly Row[], turn: number): Promise<void> {
   const typed = String(e.text || "");
   const words = wordsOf(e.origin, typed);
   // Its row is taken before anything is waited for: another submission can end meanwhile, and looks for its own.
@@ -924,7 +1024,9 @@ async function take($: Engine, memory: Memory, e: Frozen<PromptSubmitInput>, giv
   // Masked before it is cut: half a secret would not be known as one.
   const notices = isNotice ? noticesIn(await mask($, given)) : [];
   if (notices.length) await changeLog($, memory, withNotices(notices));
-  if (!words && !isNotice) return;
+  // A program's prompt of nothing but such a block has no words of the person. The log says that there was one.
+  const isBare = !words && e.origin?.kind === "sdk" && typed.includes("<system-reminder");
+  if (!words && !isNotice && !isBare) return;
   // A command without arguments says nothing, and what follows /compact is about the compaction itself.
   const isSilent = Boolean(e.command && (e.command.name === "compact" || !String(e.command.args || "").trim()));
   const author = isNotice ? "other" : authorOf({ origin: e.origin, isMeta: e.isMeta === true, isSilent }, words);
@@ -938,27 +1040,27 @@ async function take($: Engine, memory: Memory, e: Frozen<PromptSubmitInput>, giv
     return;
   }
   let to = "";
-  if (isShortReply(words)) {
-    let messages: Messages = [];
-    try {
-      const got: unknown = await $.session.messages();
-      if (Array.isArray(got)) messages = got as Messages;
-    } catch (_) { /* a host that does not give them: the compaction looks in its own transcript */ }
+  let after = "";
+  if (!row || isShortReply(words)) {
+    const end = await recent($);
+    if (!row) after = end.after;
     // Enough of the end for what is quoted of it, cut before the mask only where nothing of the quote is near.
-    to = answered(await mask($, endOf(lastSaid(messages), 4000)));
+    if (words && isShortReply(words)) to = answered(await mask($, endOf(lastSaid(end.messages), 4000)));
   }
   const text = await mask($, words);
   const sum = idOf(words);
-  const id = row?.id || `t${Number(await $.clock.now()).toString(36)}-${memory.count += 1}-${sum.slice(0, 4)}`;
+  const id = row?.id || `t${Number(await $.clock.now()).toString(36)}-${turn}-${sum.slice(0, 4)}`;
   remember(memory, id, words);
+  memory.order.set(id, turn);
   const entry: Entry = {
-    id, sum, text, ...(to ? { to } : {}), ...(row ? { isShown: true as const } : e.turnId ? {} : { isUnplaced: true as const }),
+    id, sum, text, isUnsaved: true, ...(to ? { to } : {}),
+    ...(row ? { isShown: true as const } : { ...(after ? { after } : {}), ...(e.turnId ? {} : { isUnplaced: true as const }) }),
     ...(text !== words ? { isMasked: true as const } : {}), ...(words !== typed && idOf(typed) !== sum ? { isPart: true as const } : {}),
     // A block that a hook put beside the words leaves them as they were typed.
     ...(given !== typed && idOf(given) !== idOf(typed) && idOf(split(given).words) !== sum ? { given: idOf(given) } : {}),
     ...(author === "unverified" ? { unverified: true as const } : {}),
   };
-  await changeLog($, memory, log => withEntry(entry)(withOthers(rest)(log)));
+  await changeLog($, memory, log => withEntry(entry, heardAfter(memory, turn))(withOthers(rest)(log)));
 }
 
 async function masked($: Engine, e: Entry): Promise<Entry> {
@@ -975,18 +1077,30 @@ function number(v: unknown, fallback: number): number {
   return v === undefined || v === null || v === "" || Number.isNaN(n) ? fallback : Math.max(0, n);
 }
 
-// The record joined with the conversation that is being compacted.
-async function joinedWith($: Engine, e: Input, memory: Memory): Promise<{ before: Log; joined: Joined; safe: Entry[] }> {
+// The record joined with the conversation that is being compacted. A compaction that the person asked for runs between
+// two turns.
+async function joinedWith($: Engine, e: Input, memory: Memory): Promise<Base> {
   await memory.queue;
-  const before = (await readLog($, memory)).log;
-  const joined = gather(before, e.messages, memory.whole);
-  return { before, joined, safe: await Promise.all(joined.own.map(m => masked($, m))) };
+  const { log: before, version } = await readLog($, memory);
+  const joined = gather(before, e.messages, memory.whole, e.trigger === "manual");
+  // A card that was moved or deleted is not named as the place where a message stands.
+  const cards = [...new Set([before.card, ...joined.own.map(m => m.card || "")])].filter(Boolean);
+  const there = new Set((await Promise.all(cards.map(async card => ((await fsExists($, card)) ? card : "")))).filter(Boolean));
+  const own = joined.own.map((m): Entry => {
+    const { card, ...rest } = m;
+    return !card || there.has(card) ? m : { ...rest, isUnsaved: true };
+  });
+  return {
+    before, joined: { ...joined, own }, safe: await Promise.all(own.map(m => masked($, m))),
+    isBlind: version === undefined && !memory.hasRead, hasCards: there.has(before.card),
+  };
 }
 
 // What a compaction needs before it lands: the small model's answer, and the card on disk.
 async function handOver($: Engine, e: Input, settings: Settings, memory: Memory): Promise<Made | undefined> {
   const { model, effort, censusCommand, handoffDir, tailLimit } = settings;
-  const { before, joined, safe } = await joinedWith($, e, memory);
+  const base = await joinedWith($, e, memory);
+  const { before, joined, safe, hasCards } = base;
   const { own, speakers, unseen, gone } = joined;
   // The messages that the transcript does not show, under the numbers they have in the log.
   const lacking = fitted(unseen.map(i => own[i]!), UNSEEN_CHARS).map((m, k, all) => {
@@ -1033,7 +1147,7 @@ async function handOver($: Engine, e: Input, settings: Settings, memory: Memory)
         (previous ? PREVIOUS_CARD_INSTRUCTION + "\n\n" : "") +
         `In the <summary> block: ${SUMMARY_INSTRUCTION}\n\n` +
         `In the <handoff> block: ${HANDOFF_INSTRUCTION}${extra}`,
-      maxTokens: 8000,
+      maxTokens: ANSWER_TOKENS,
       timeoutMs: 180_000,
     });
     if (r.isAnswered) {
@@ -1045,7 +1159,10 @@ async function handOver($: Engine, e: Input, settings: Settings, memory: Memory)
   } catch (err) {
     why = `error: ${err}`;
   }
-  const parsed = blocks(answer);
+  let parsed = blocks(answer);
+  if (parsed.summary && !isGrounded(`${parsed.summary}\n${parsed.handoff}`, `${transcript}\n${lacking}`)) {
+    parsed = { summary: "", handoff: "", why: "a reply that names nothing of the conversation" };
+  }
   const text = await mask($, parsed.summary);
   const summary = text.length >= MIN_SUMMARY_CHARS ? text : "";
   if (!summary && !why) why = parsed.why || "short reply";
@@ -1062,7 +1179,7 @@ async function handOver($: Engine, e: Input, settings: Settings, memory: Memory)
   const sections = modelWrote ? parsed.handoff
     : previous ? `The model wrote no sections for this card. These are from the card before it, ${previousPath}, and are not updated.\n\n${previous}` : "";
   const talk = await conversationSection($, e.messages, joined, new Set(kept));
-  const log = logSection(safe, gone, Boolean(before.card));
+  const log = logSection(safe, joined, hasCards);
   const main = [sections, todosSection(todos), runningSection(running), talk.main, background].filter(Boolean).join("\n\n");
   let card: Card | undefined;
   if (dir && (main || log.text || talk.kept)) {
@@ -1085,31 +1202,40 @@ async function handOver($: Engine, e: Input, settings: Settings, memory: Memory)
     $.ui.log(`segue: fallback to built-in (${why})`);
     $.ui.toast(`built-in summary used (${why.split(":")[0]})` + (card ? `; handoff card: ${card.path}` : ""));
   }
-  const goesOn = new Set([...running.isListed ? running.agents.map(a => a.use.tool_use_id) : [], ...running.runs.map(u => u.tool_use_id)]);
+  const goesOn = new Set([...running.agents.map(a => a.use.tool_use_id), ...running.runs.map(u => u.tool_use_id)]);
   return {
-    before, joined, safe, summary, kept, hasTail: tail.length > 0, ...(card ? { card } : {}), inCard: card ? log.inCard : new Set<number>(), todos,
-    launches: await Promise.all(launches.filter(l => (l.use.tool === "Bash" ? !l.notice : goesOn.has(l.use.tool_use_id))).map(l => reduced($, l))),
-    running: running.agents.length + running.runs.length,
+    ...base, summary, kept, hasTail: tail.length > 0, ...(card ? { card } : {}), inCard: card ? log.inCard : new Set<number>(), todos,
+    launches: fewer(await Promise.all(launches.filter(l => (l.use.tool === "Bash" ? !l.notice : goesOn.has(l.use.tool_use_id))).map(l => reduced($, l)))),
+    running: running.agents.length + running.runs.length, isListed: running.isListed,
   };
 }
 
 // What there is without all that, when something went wrong on the way: the person's messages.
 async function recovered($: Engine, e: Input, memory: Memory): Promise<Made> {
-  const rest = { summary: "", kept: [], hasTail: false, inCard: new Set<number>(), running: 0 };
+  const rest = { summary: "", kept: [], hasTail: false, inCard: new Set<number>(), running: 0, isListed: true };
   try {
     const all = await joinedWith($, e, memory);
     return { ...all, ...rest, todos: tracker(e.messages, all.before.tracker, all.before.applied), launches: all.before.running };
   } catch (_) {
-    const before = (await readLog($, memory)).log;
+    const { log: before, version } = await readLog($, memory);
     const own = before.own.flatMap(m => (memory.whole.has(m.id) ? [{ ...m, text: memory.whole.get(m.id)! }] : m.isGone ? [] : [m]));
-    const joined: Joined = { own, gone: before.gone, speakers: new Map(), places: new Map(), unseen: [], hosts: new Set() };
-    return { before, joined, safe: await Promise.all(own.map(m => masked($, m))), ...rest, todos: before.tracker, launches: before.running };
+    const joined: Joined = { own, gone: before.gone, lost: before.lost, speakers: new Map(), places: new Map(), unseen: [], hosts: new Set() };
+    return {
+      before, joined, safe: await Promise.all(own.map(m => masked($, m))), isBlind: version === undefined && !memory.hasRead, hasCards: Boolean(before.card),
+      ...rest, todos: before.tracker, launches: before.running,
+    };
   }
 }
 
 // The conversation as it reads after the compaction: the summary, the user log, where to go on, and what stays of the
 // messages. `messages` are the summary and what stays, segue's or the engine's.
-async function resumed($: Engine, e: Input, settings: Settings, memory: Memory, made: Made, messages: Messages): Promise<Frozen<SessionMessage>[]> {
+async function resumed($: Engine, e: Input, settings: Settings, memory: Memory, first: Made, messages: Messages): Promise<Frozen<SessionMessage>[]> {
+  let made = first;
+  if (made.isBlind) {
+    // The engine may give its record now. What the card has stands there under other numbers then.
+    const again = await joinedWith($, e, memory);
+    if (!again.isBlind) made = { ...made, ...again, inCard: new Set(), ...(made.card ? { card: { ...made.card, lines: new Map() } } : {}) };
+  }
   const { before, joined, safe, card, inCard, summary } = made;
   const placeOf = new Map<unknown, number>(e.messages.map((m, i) => [m.handle ?? m, i]));
   // An earlier compaction's log and pointer do not stay beside the new ones, unless they are somebody's own text.
@@ -1123,24 +1249,34 @@ async function resumed($: Engine, e: Input, settings: Settings, memory: Memory, 
   rest.forEach((m, k) => {
     const place = placeOf.get(m.handle ?? m) ?? -1;
     for (const i of joined.places.get(place) || []) below.set(i, k);
-    if (joined.hosts.has(place)) others.push(`=${idOf(m.text || "")}`);
+    if (joined.hosts.has(place)) others.push(`${k}=${idOf(m.text || "")}`);
   });
   const applied = rest.flatMap(m => m.toolUses || []).filter(u => isTrackerTool(u.tool)).map(u => u.tool_use_id).filter(Boolean);
   const outcome = {
-    own: safe, gone: joined.gone, below, others, card: card?.path || "", inCard, tracker: made.todos, applied, running: made.launches,
+    own: safe, gone: joined.gone, lost: joined.lost, below, others, card: card?.path || "", inCard, tracker: made.todos, applied, running: made.launches,
   };
 
-  // All that takes time is done: what comes in from here on is a message after the compaction.
+  // All that takes time is done but for the write itself. What comes in during that is in the record behind it: the log is
+  // put together again, so that the message stands in it too.
   let log: Rendered | undefined;
-  await changeLog($, memory, now => {
+  const logOf = (now: Log) => {
     const late = since(now, before).map(m => { const text = memory.whole.get(m.id); return text === undefined ? m : { ...m, text }; });
     const texts = [...joined.own, ...late];
-    log = texts.length ? renderLog(texts, new Set(below.keys()), {
-      gone: joined.gone, late: late.length, hasCards: Boolean(before.card), ...(card ? { card: card.path, inCard } : {}),
+    log = texts.length ? renderLog(texts, below, {
+      gone: joined.gone, lost: joined.lost, late: late.length, hasCards: made.hasCards, ...(card ? { card: card.path, inCard } : {}),
     }) : undefined;
-    return carry(now, before, outcome, log?.text || "");
-  });
-  const point = card ? pointer(card, e.trigger, settings.censusCommand, made.running, Boolean(summary), log) : "";
+    return log?.text || "";
+  };
+  let landed = await changeLog($, memory, now => carry(now, before, outcome, logOf(now)), made.isBlind);
+  for (let again = 0; again < 3; again++) {
+    await memory.queue;
+    const now = (await readLog($, memory)).log;
+    // Another compaction has landed since: its log stands.
+    if (now.log !== landed.log || !since(now, landed).length) break;
+    const mine = landed.log;
+    landed = await changeLog($, memory, held => (held.log === mine ? { ...held, log: idOf(logOf(held)) } : held), made.isBlind);
+  }
+  const point = card ? pointer(card, e.trigger, settings.censusCommand, made, Boolean(summary), log) : "";
   if (!summary) return [...messages.slice(0, next), ...(log ? [message(log.text)] : []), ...(point ? [message(point)] : []), ...rest];
   const text = SUMMARY_PREFIX + " The summary below covers the earlier portion of the conversation.\n\nSummary:\n" + summary +
     (point ? "\n\n" + point : "") +
@@ -1168,12 +1304,13 @@ export const register: Register = (on, options) => {
   // it out.
   on("prompt.submit", async ($, e, next) => {
     const memory = memoryOf(await sessionId($));
+    const turn = memory.count += 1;
     const rows: Row[] = [];
     memory.open.add(rows);
     let r: Awaited<ReturnType<typeof next>>;
     try { r = await next(e); } finally { memory.open.delete(rows); }
     if (r && typeof r.drop === "string") return r;
-    await take($, memory, e, String((r && typeof r.text === "string" ? r.text : e.text) || ""), rows);
+    await take($, memory, e, String((r && typeof r.text === "string" ? r.text : e.text) || ""), rows, turn);
     return r;
   }).catch(($, e, next) => {
     $.ui.log(`segue: a prompt was not recorded: ${next.error?.message}`);
@@ -1205,8 +1342,12 @@ export const register: Register = (on, options) => {
     if (e.agentId) return await next(e);
     const memory = memoryOf(await sessionId($));
     for (const { type, tool_use_id: id, is_error: isError, content } of e.message.content) {
-      const text = type === "tool_result" && !isError ? dialogAnswers(textOf(content)) : "";
-      if (text && typeof id === "string") changeLater(memory, withEntry(dialogEntry(id, text, await mask($, text))));
+      if (type !== "tool_result" || isError || typeof id !== "string") continue;
+      const said = dialogAnswers(textOf(content));
+      if (!said.text) continue;
+      const turn = memory.count += 1;
+      memory.order.set(id, turn);
+      changeLater(memory, withEntry(dialogEntry(id, said, await mask($, said.text)), heardAfter(memory, turn)));
     }
     return await next(e);
   }).catch((_$, e, next) => next(e));

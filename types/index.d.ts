@@ -22,8 +22,15 @@ export type SegueEntry = {
   isShown?: true;
   /** The last compaction left it in the conversation: which message behind the log it is. */
   below?: number;
+  /**
+   * Of one that has no row: the last row there was when it was sent, or `#…`, how many there were, on a host that does
+   * not name them.
+   */
+  after?: string;
   /** Whether the transcript has it is not known: it was sent while a compaction ran, or its row was not seen. */
   isUnplaced?: true;
+  /** No card has it yet. */
+  isUnsaved?: true;
   /** Its text no longer fits here; the transcript has it. */
   isGone?: true;
   /** A secret in the text is masked: it is not word for word what was written. */
@@ -48,15 +55,16 @@ export type SegueLog = {
   own: SegueEntry[];
   /**
    * Messages in the user's role that are somebody else's: the row's id, or `=…`, the hash of the text, where the row was
-   * not seen or has a new id since a compaction.
+   * not seen. A compaction gives the rows it leaves new ids: `2=…` is the third message behind the log.
    */
   others: string[];
   /** Task notifications. One that reached a running turn is not in the transcript a compaction hook gets. */
   notices: SegueNotice[];
   /** How many compactions have put the record together. */
   round: number;
-  /** How many of the person's messages are in the cards only. */
+  /** How many of the person's messages no longer fit here, and how many of those are in no card either. */
   gone: number;
+  lost: number;
   /** The last card written in this conversation. */
   card: string;
   /** A hash of the log that the last compaction put into the conversation. */

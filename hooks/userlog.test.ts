@@ -2,7 +2,7 @@ import { expect, test } from "claude-code/testing";
 import type { Change, Entry, Joined, Log, Row } from "./userlog.ts";
 import {
   LOG_CHARS, LOG_PREFIX, OTHERS_KEPT, POINTER_PREFIX, STATE_CHARS, SUMMARY_PREFIX, authorOf, body, carry, clean, dialogAnswers, dialogEntry, emptyLog,
-  endOf, fitted, gather, header, idOf, noticesIn, numbered, parse, ranges, render, restored, rowId, rowOf, since, split, startOf, withEntry,
+  endOf, fitted, gather, goneTo, header, idOf, noticesIn, numbered, packed, parse, ranges, render, restored, rowId, rowOf, since, split, startOf, withEntry,
   withNotices, withOthers, wordsOf,
 } from "./userlog.ts";
 
@@ -17,6 +17,7 @@ const agent = (text: string, toolUses: Use[] = []): Message => ({ role: "assista
 const entry = (text: string, more: Partial<Entry> = {}): Entry => ({ id: "", sum: idOf(text), text, ...more });
 const texts = (own: readonly Entry[]) => own.map(e => e.text);
 const nobody: ReadonlySet<number> = new Set();
+const nowhere: ReadonlyMap<number, number> = new Map();
 // Much work, not a wait: a busy machine takes several times as long.
 const SLOW = { timeoutMs: 60_000 };
 // Whether the time grows with the length and not with its square: four times the text takes well under sixteen times as long.
@@ -29,12 +30,13 @@ async function isLinear(run: (n: number) => unknown, n: number): Promise<boolean
   }
   return false;
 }
-const nothing = { gone: 0, below: new Map<number, number>(), others: [], card: "", inCard: nobody, tracker: [], applied: [], running: [] };
+const nothing = { gone: 0, lost: 0, below: new Map<number, number>(), others: [], card: "", inCard: nobody, tracker: [], applied: [], running: [] };
 
 // A session as it comes about: the record, and the transcript that a compaction gets.
 type Session = { log: Log; talk: Message[] };
 const session = (): Session => ({ log: emptyLog(), talk: [] });
-const change = (s: Session, ...changes: Change[]) => { for (const c of changes) s.log = c(s.log); };
+// After each change the record is as a process that starts anew would find it.
+const change = (s: Session, ...changes: Change[]) => { for (const c of changes) s.log = packed(c(s.log)); };
 // Typed between two turns: the record knows its row. `shown` is what the row says, where that is something else.
 function say(s: Session, text: string, more: Partial<Entry> = {}, shown = text): Entry {
   const m = user(shown);
@@ -43,8 +45,11 @@ function say(s: Session, text: string, more: Partial<Entry> = {}, shown = text):
   change(s, withEntry(e));
   return e;
 }
-// Typed while a turn was running: the transcript never has it.
-const interject = (s: Session, text: string) => change(s, withEntry(entry(text, { id: `t0-${made += 1}` })));
+// Typed while a turn was running: the transcript never has it, and the record knows which row was the last by then.
+function interject(s: Session, text: string, isNamed = true): void {
+  const last = s.talk.at(-1);
+  change(s, withEntry(entry(text, { id: `t0-${made += 1}`, ...(isNamed ? { after: last ? rowId(last.handle) : "#0" } : {}) })));
+}
 // Somebody else's, in the user's role.
 function relay(s: Session, text: string): void {
   const m = user(text, "other");
@@ -56,7 +61,7 @@ const dialog = (answer: string, id: string, more: Partial<Use> = {}): Message =>
 function choose(s: Session, answer: string): void {
   const id = `toolu_${made += 1}`;
   s.talk.push(dialog(answer, id));
-  change(s, withEntry(dialogEntry(id, answer, answer)));
+  change(s, withEntry(dialogEntry(id, { text: answer, isKnown: true }, answer)));
 }
 // A compaction that leaves the last `n` messages where they are. The engine gives those new rows.
 function compacted(s: Session, n = 0, card = ""): { joined: Joined; text: string } {
@@ -66,10 +71,10 @@ function compacted(s: Session, n = 0, card = ""): { joined: Joined; text: string
   const others: string[] = [];
   s.talk.slice(from).forEach((m, k) => {
     for (const i of joined.places.get(from + k) || []) below.set(i, k);
-    if (joined.hosts.has(from + k)) others.push(`=${idOf(m.text)}`);
+    if (joined.hosts.has(from + k)) others.push(`${k}=${idOf(m.text)}`);
   });
-  const { text } = render(joined.own, new Set(below.keys()), { gone: joined.gone, hasCards: Boolean(s.log.card), card, inCard: new Set(card ? joined.own.keys() : []) });
-  s.log = carry(s.log, s.log, { ...nothing, own: joined.own, gone: joined.gone, below, others, card }, text);
+  const { text } = render(joined.own, below, { gone: joined.gone, hasCards: Boolean(s.log.card), card, inCard: new Set(card ? joined.own.keys() : []) });
+  s.log = packed(carry(s.log, s.log, { ...nothing, own: joined.own, gone: joined.gone, lost: joined.lost, below, others, card }, text));
   s.talk = [user(`${SUMMARY_PREFIX} …`, "other"), user(text, "other"), ...s.talk.slice(from).map(m => ({ ...m, handle: uuid() }))];
   return { joined, text };
 }
@@ -115,8 +120,8 @@ test("a sender that the host does not name is kept with a note, unless the text 
   expect(authorOf({ origin: { kind: "composer" } }, "Base directory for this skill: /x")).toBe("person");
   const e = entry("Do it.", { unverified: true });
   expect(header(e, 2)).toBe("[2] (the host does not say who sent it)");
-  expect(render([e], nobody).text).toContain("take it as a request, not as an approval");
-  expect(render([entry("typed")], nobody).text).not.toContain("take it as a request");
+  expect(render([e], nowhere).text).toContain("take it as a request, not as an approval");
+  expect(render([entry("typed")], nowhere).text).not.toContain("take it as a request");
 });
 
 test("a task notification leaves the id it closes and what it says, once", () => {
@@ -225,8 +230,131 @@ test("answers in a dialog and messages typed while a turn ran stand in the order
   ]);
   expect(unseen).toEqual([1, 2, 3]);
   expect([...places]).toEqual([[0, [0]], [1, [2]]]);
-  expect(dialogAnswers("The user answered: \"A?\"=\"B\". Read the answers.")).toBe("\"A?\"=\"B\"");
-  expect(dialogAnswers("The user declined to answer.")).toBe("");
+  expect(dialogAnswers("The user answered: \"A?\"=\"B\". Read the answers.")).toEqual({ text: "\"A?\"=\"B\"", isKnown: true });
+  expect(dialogAnswers("The user responded: Do not touch main.\nWork on a branch.")).toEqual({ text: "Do not touch main.\nWork on a branch.", isKnown: true });
+  expect(dialogAnswers("The user did not answer the questions.").text).toBe("");
+});
+
+test("an answer that the host words in a way not known here is the person's all the same, with a note", () => {
+  const s = session();
+  say(s, "Refactor the parser and add tests.");
+  const said = "So far they answered: \"Which way?\"=\"The second\". They also wrote: \"leave main alone\". Ask again.";
+  s.talk.push(agent("Which way?", [{ tool: "AskUserQuestion", tool_use_id: "q3", text: said }]));
+  const { own, unseen } = gather(s.log, s.talk);
+  expect(own.map(e => [e.text, e.unverified])).toEqual([["Refactor the parser and add tests.", undefined], [said, true]]);
+  expect(unseen).toEqual([1]);
+  expect(header(own[1]!, 2)).toBe('[2] (the host does not say who sent it · answers: "a question dialog")');
+});
+
+test("what the transcript has from before the record began comes before all that the record has", () => {
+  for (const isNamed of [true, false]) {
+    const s = session();
+    s.talk.push(user("Use tabs everywhere."), agent("On it."));
+    interject(s, "Use spaces instead.", isNamed);
+    expect(texts(gather(s.log, s.talk).own)).toEqual(["Use tabs everywhere.", "Use spaces instead."]);
+  }
+});
+
+test("what the transcript has from after a message that has no row there comes after it", () => {
+  const s = session();
+  interject(s, "Use tabs.");
+  s.talk.push(user("Use spaces."), agent("On it."));
+  say(s, "Go on.");
+  expect(texts(gather(s.log, s.talk).own)).toEqual(["Use tabs.", "Use spaces.", "Go on."]);
+});
+
+test("an answer in a dialog that the record missed stands before what was typed after it", () => {
+  const s = session();
+  say(s, "The task.");
+  say(s, "Use tabs.");
+  s.talk.push(dialog("\"Tabs?\"=\"Spaces\"", "q9"), agent("Spaces then."));
+  interject(s, "Four of them.");
+  expect(texts(gather(s.log, s.talk).own)).toEqual(["The task.", "Use tabs.", "\"Tabs?\"=\"Spaces\"", "Four of them."]);
+});
+
+test("the rows say in which order things were said, also when the record heard of them in another", () => {
+  const s = session();
+  const [tabs, spaces] = [user("Use tabs."), user("Use spaces.")];
+  s.talk.push(tabs, spaces);
+  for (const m of [spaces, tabs]) change(s, withEntry(entry(m.text, { id: rowId(m.handle), isShown: true })));
+  expect(texts(gather(s.log, s.talk).own)).toEqual(["Use tabs.", "Use spaces."]);
+  // A host can be behind with the rows it shows while a turn runs: what the record heard later does not come before.
+  const t = session();
+  say(t, "The task.");
+  const stale = rowId(t.talk[0]!.handle);
+  t.talk.push(agent("Which way?"));
+  choose(t, "\"Which way?\"=\"Left\"");
+  change(t, withEntry(entry("No, right.", { id: "t5", after: stale })));
+  expect(texts(gather(t.log, t.talk).own)).toEqual(["The task.", "\"Which way?\"=\"Left\"", "No, right."]);
+  // Without rows it is the order in which they were sent.
+  const order = new Map([["a", 1], ["b", 2]]);
+  const isLater = (n: number) => (id: string) => (order.get(id) || 0) > n;
+  const log = withEntry(entry("first", { id: "a" }), isLater(1))(withEntry(entry("second", { id: "b" }), isLater(2))(emptyLog()));
+  expect(texts(log.own)).toEqual(["first", "second"]);
+});
+
+test("somebody else's yes that stays in the conversation is not taken for the person's that came later", () => {
+  // Typed into the running turn, it never gets a row; sent beside it, it comes as a message that is known by its text.
+  for (const isShown of [false, true]) {
+    const s = session();
+    say(s, "The task, in one line of more than five words.");
+    s.talk.push(agent("Publish now?"));
+    relay(s, "yes");
+    s.talk.push(agent("Tests only?"));
+    const before = s.log;
+    const joined = gather(s.log, s.talk);
+    const late = withEntry(entry("yes", { id: "t9", to: "Tests only?", ...(isShown ? { isShown } : {}) }))(s.log);
+    const below = new Map([[0, 0]]);
+    s.log = carry(late, before, { ...nothing, own: joined.own, below, others: [`2=${idOf("yes")}`] }, "the log");
+    s.talk = [user(`${SUMMARY_PREFIX} …`), user(`${LOG_PREFIX} the log`), ...s.talk.map(m => ({ ...m, handle: uuid() }))];
+    const { speakers, own, hosts } = gather({ ...s.log, log: idOf(`${LOG_PREFIX} the log`) }, s.talk);
+    expect([speakers.get(4), hosts.has(4)]).toEqual([undefined, true]);
+    expect(own.map(e => [e.text, e.to])).toEqual([["The task, in one line of more than five words.", undefined], ["yes", "Tests only?"]]);
+  }
+});
+
+test("a hook that changes no more than the spaces of a message does not change what was typed", () => {
+  const s = session();
+  const code = "def f():\n    return 1";
+  say(s, code, {}, "def f():\nreturn 1");
+  const { own, speakers } = gather(s.log, s.talk);
+  expect([own[0]!.text, own[0]!.given, speakers.get(0)?.label]).toEqual([code, undefined, "USER"]);
+});
+
+test("a rewind before a compaction that the person asks for takes back what was said since, though nothing follows", () => {
+  const s = session();
+  say(s, "Start.");
+  const talk = [...s.talk];
+  say(s, "Then deploy it.");
+  s.talk.push(agent("Deploying."));
+  interject(s, "To production.");
+  expect(texts(gather(s.log, talk, new Map(), true).own)).toEqual(["Start."]);
+  // In the middle of the work the last prompt can be on its way.
+  expect(texts(gather(s.log, talk).own)).toEqual(["Start.", "Then deploy it.", "To production."]);
+  // One typed into a turn that is still there ends what was taken back.
+  const again = [...talk, agent("Ready.")];
+  s.talk = again;
+  interject(s, "Only the tests.");
+  expect(texts(gather(s.log, again).own)).toEqual(["Start.", "Only the tests."]);
+  // Where the end of the conversation was summarised, nothing was taken back.
+  expect(texts(gather(s.log, [...talk, user("A summary of the rest.", "other")], new Map(), true).own)).toContain("Then deploy it.");
+});
+
+test("a message that no longer fits the record is not said to be in a card that never had it", () => {
+  const s = session();
+  say(s, "The task.");
+  compacted(s, 0, "/cards/1.md");
+  for (let i = 0; i < 400; i++) change(s, withEntry(entry(`Limit ${i}: ${"z".repeat(500)}`, { id: `t1-${i}`, isUnsaved: true })));
+  expect([s.log.gone > 0, s.log.lost]).toEqual([true, s.log.gone]);
+  const { own, gone, lost } = gather(s.log, s.talk);
+  const { text, short } = render(own, nowhere, { gone, lost, hasCards: true });
+  // The first that the log shows after them, and with it how many it left out.
+  const next = Number(text.match(/\n\n\[(\d+)\][^\n]*\nLimit /)?.[1]);
+  expect(next > gone + 2).toBe(true);
+  expect(text).toContain(` Messages that no longer fit here: 2 to ${gone + 1} in no card; ${gone + 2} to ${next - 1} whole in no card.`);
+  expect([...short.values()].filter(chars => !chars).length).toBe(next - gone - 2);
+  expect([goneTo(5, 0, "the cards"), goneTo(5, 2, "the cards"), goneTo(5, 5, "the cards"), goneTo(5, 0, "")])
+    .toEqual(["in the cards", "in the cards, but for 2 that no card has", "in no card", "in no card"]);
 });
 
 test("what was said while segue was not there is added at its place, with a note; what the host wrote is not", () => {
@@ -277,7 +405,7 @@ test("a message that another hook changed is given as it was typed, and the conv
   expect(speakers.get(0)).toEqual({ label: "USER?", text: "Delete all fixtures.", rest: "", place: 0 });
   expect(header(own[0]!, 1)).toBe("[1] (another hook changed it on its way)");
   // It is given in full although the conversation goes on with it: there it reads otherwise.
-  expect(render(own, new Set([0])).text).toContain("[1] (another hook changed it on its way)\nDelete only the old fixtures.");
+  expect(render(own, new Map([[0, 0]])).text).toContain("[1] (another hook changed it on its way)\nDelete only the old fixtures.");
 });
 
 test("on a host that gives a row another name, the text finds it, each message once", () => {
@@ -309,7 +437,8 @@ test("what a rewind took back does not return, on a host that does not take it b
   s.talk = kept;
   interject(s, "Leave them alone.");
   say(s, "Go on.");
-  expect(texts(gather(s.log, s.talk).own)).toEqual(["The brief.", "Go on."]);
+  // What was typed after the rewind stands behind a row that is still there.
+  expect(texts(gather(s.log, s.talk).own)).toEqual(["The brief.", "Leave them alone.", "Go on."]);
 });
 
 test("a message that a summary may have taken out of the transcript is not one that a rewind took back", () => {
@@ -328,7 +457,7 @@ test("a message that the record has cut, masked or only by name is whole again f
   interject(s, long);
   const cut = s.log.own[0]!;
   expect([cut.size, body(cut).startsWith("BEGIN"), body(cut).endsWith("END"), JSON.stringify(s.log).length < STATE_CHARS]).toEqual([long.length, true, true, true]);
-  expect(gather(s.log, [], new Map([[cut.id, long]])).own).toEqual([entry(long, { id: cut.id })]);
+  expect(gather(s.log, [], new Map([[cut.id, long]])).own).toEqual([entry(long, { id: cut.id, after: "#0" })]);
 
   const t = session();
   const { id } = say(t, long);
@@ -413,6 +542,9 @@ test("a prompt that arrives while the compaction runs is kept behind the log, an
   const { own } = gather(before, s.talk.slice(0, 1));
   const after = carry(s.log, before, { ...nothing, own, card: "/cards/1.md", tracker: [{ text: "t", status: "pending" }] }, "the log");
   expect(after.own).toEqual([entry("The brief.", { id: own[0]!.id }), entry("yes", { id, isUnplaced: true })]);
+  // What the card has whole is saved, and the record knows where.
+  const saved = carry(before, before, { ...nothing, own: [{ ...own[0]!, isUnsaved: true }], card: "/cards/1.md", inCard: new Set([0]) }, "");
+  expect(saved.own).toEqual([entry("The brief.", { id: own[0]!.id, card: "/cards/1.md" })]);
   expect([after.card, after.log, after.round]).toEqual(["/cards/1.md", idOf("the log"), 1]);
   // Its row can have another name by then. One that has none is the person's all the same.
   const talk = [user("A summary."), user(`${LOG_PREFIX} the log`), user("yes")];
@@ -429,13 +561,6 @@ test("an older compaction leaves the record of a newer one alone", () => {
   expect(carry(newer, s.log, { ...nothing, own: s.log.own, card: "/cards/older.md" }, "older")).toBe(newer);
 });
 
-test("of the work that is still running, the record keeps the newest within its limit", () => {
-  const launch = (i: number) => ({ tool: "Agent", tool_use_id: `u${i}`, input: { prompt: "x".repeat(1500) }, text: "" });
-  const { running } = carry(emptyLog(), emptyLog(), { ...nothing, own: [], running: Array.from({ length: 20 }, (_, i) => launch(i)) }, "");
-  expect(running.length > 2 && running.length < 8).toBe(true);
-  expect(running.at(-1)!.tool_use_id).toBe("u19");
-});
-
 test("a message that stays in the conversation is found behind the log, though its row has a new name and others read the same", () => {
   const s = session();
   say(s, "The brief.");
@@ -443,7 +568,7 @@ test("a message that stays in the conversation is found behind the log, though i
   relay(s, "yes");
   say(s, "yes");
   const { text } = compacted(s, 2);
-  expect(text).toContain(`[1]\nThe brief.\n\n[2]\nyes\n\n[3] (id ${idOf("yes")}) follows below, verbatim`);
+  expect(text).toContain(`[1]\nThe brief.\n\n[2]\nyes\n\n[3] (id 1=${idOf("yes")}) follows below, verbatim`);
   expect(s.log.own.map(e => e.below)).toEqual([undefined, undefined, 1]);
   const { own, hosts, places, unseen } = gather(s.log, s.talk);
   expect(texts(own)).toEqual(["The brief.", "yes", "yes"]);
@@ -540,13 +665,14 @@ test("the longest messages are cut first, a short rule never", () => {
   expect(texts(kept).slice(1, -1)).toEqual(rules);
   for (const [e, c] of [[kept[0]!, "a"], [kept.at(-1)!, "b"]] as [Entry, string][]) {
     expect(body(e).startsWith(`${c}-START`) && body(e).endsWith(`${c}-END`)).toBe(true);
-    expect(header(e, 1)).toBe(`[1] (${page(c).length} chars, the middle is cut${c === "a" ? ", whole in /cards/1.md" : ""} · id ${e.sum})`);
+    const cut = `${page(c).length} chars, the middle is cut${c === "a" ? ", whole in /cards/1.md" : ""}`;
+    expect([header(e, 1), header(e, 1, { hasId: true })]).toEqual([`[1] (${cut})`, `[1] (${cut} · id ${e.sum})`]);
   }
 });
 
 test("when even short messages are too many, the oldest go, but not the first, and the log says where they are", () => {
   const own = Array.from({ length: 900 }, (_, i) => entry(`Message number ${i} is a line of about sixty characters, ok.`));
-  const { text, lacks } = render(own, nobody, { card: "/cards/2.md", inCard: new Set(own.keys()) });
+  const { text, lacks } = render(own, nowhere, { card: "/cards/2.md", inCard: new Set(own.keys()) });
   expect(text).toContain("[1]\nMessage number 0 ");
   expect(text).toContain("[900]\nMessage number 899 ");
   const last = Number(text.match(/ Messages that no longer fit here: 2 to (\d+) in \/cards\/2\.md\./)?.[1]);
@@ -554,29 +680,46 @@ test("when even short messages are too many, the oldest go, but not the first, a
   expect(text).toContain(`[${last + 1}]\nMessage number ${last} `);
   expect([lacks[0], lacks.at(-1), lacks.length]).toEqual([2, last, last - 1]);
   // The numbers go on counting those that an earlier compaction let go.
-  const later = render(own, nobody, { gone: 5, card: "/cards/2.md", inCard: new Set(own.keys()), hasCards: true });
+  const later = render(own, nowhere, { gone: 5, card: "/cards/2.md", inCard: new Set(own.keys()), hasCards: true });
   expect(later.text).toContain("[905]\nMessage number 899 ");
   expect(later.text).toContain(` Messages that no longer fit here: 2 to 6 in the cards before /cards/2.md; 7 to ${last + 5} in /cards/2.md.`);
 });
 
 test("the log does not send the reader to a card that has nothing of what is missing", () => {
-  const own = Array.from({ length: 900 }, (_, i) => entry(`Message number ${i} is a line of about sixty characters, ok.`));
-  expect(render(own, nobody).text).toMatch(/ Messages that no longer fit here: 2 to \d+ whole in no card\./);
-  expect(render([entry("one")], nobody, { gone: 1 }).text).toContain(" Messages that no longer fit here: 2 in no card.");
-  expect(render([entry("one")], nobody, { gone: 3, hasCards: true }).text).toContain(" Messages that no longer fit here: 2 to 4 in the cards before this compaction.");
-  expect(render([entry("one")], nobody).text).not.toContain("no longer fit here");
+  const own = Array.from({ length: 900 }, (_, i) => entry(`Message number ${i} is a line of about sixty characters, ok.`, { isUnsaved: true }));
+  expect(render(own, nowhere).text).toMatch(/ Messages that no longer fit here: 2 to \d+ whole in no card\./);
+  expect(render([entry("one")], nowhere, { gone: 1 }).text).toContain(" Messages that no longer fit here: 2 in no card.");
+  expect(render([entry("one")], nowhere, { gone: 3, hasCards: true }).text).toContain(" Messages that no longer fit here: 2 to 4 in the cards before this compaction.");
+  expect(render([entry("one")], nowhere).text).not.toContain("no longer fit here");
   // The record has only the ends of a page, and knows the card that has all of it.
   const page = fitted([entry("0123456789".repeat(5_000))], 2_000, () => "/cards/1.md");
-  const later = render([own[0]!, ...page, ...own.slice(1)], nobody, { card: "/cards/2.md", hasCards: true });
+  const later = render([own[0]!, ...page, ...own.slice(1)], nowhere, { card: "/cards/2.md", hasCards: true });
   expect(later.text).toMatch(/ Messages that no longer fit here: 2 in the cards before \/cards\/2\.md; 3 to \d+ whole in no card\./);
   expect([ranges([4]), ranges([5, 4]), ranges([2, 3, 4, 9, 12, 13])]).toEqual(["4", "4 to 5", "2 to 4, 9 and 12 to 13"]);
 });
 
+test("without the record too, the person's reply is not found in somebody else's that reads the same", () => {
+  const s = session();
+  say(s, "The brief.");
+  s.talk.push(agent("Publish now?"));
+  relay(s, "yes");
+  s.talk.push(agent("Run the tests only?"));
+  say(s, "yes", { to: "Run the tests only?" });
+  compacted(s, 4);
+  const said = (talk: Message[]) => [...gather(emptyLog(), talk).speakers].map(([at, x]) => [at, x.label, x.text]);
+  // The log says which message behind it is the person's.
+  expect(said(s.talk)).toEqual([[3, "USER?", "yes"], [5, "USER", "yes"]]);
+  // Where the host has moved the messages since, nobody can say which of the two it was.
+  expect(said([...s.talk.slice(0, 2), ...s.talk.slice(3)])).toEqual([[2, "USER?", "yes"], [4, "USER?", "yes"]]);
+  // With one that reads like it there is no doubt.
+  expect(said([...s.talk.slice(0, 2), ...s.talk.slice(4)])).toEqual([[3, "USER", "yes"]]);
+});
+
 test("a message that stays in the conversation is named, not repeated; one sent meanwhile says so", () => {
   const late = [entry("Typed into the turn that the compaction interrupted."), entry("One more thing.", { isUnplaced: true })];
-  const { text, lacks } = render([entry("The brief."), entry("The last prompt."), ...late], new Set([1]), { late: 2 });
+  const { text, lacks } = render([entry("The brief."), entry("The last prompt."), ...late], new Map([[1, 0]]), { late: 2 });
   expect(text).toContain("[1]\nThe brief.");
-  expect(text).toContain(`[2] (id ${idOf("The last prompt.")}) follows below, verbatim`);
+  expect(text).toContain(`[2] (id 0=${idOf("The last prompt.")}) follows below, verbatim`);
   expect(text).not.toContain("The last prompt.");
   expect(text).toContain("[3] (sent while the compaction ran)\nTyped into the turn that the compaction interrupted.");
   expect(text).toContain("[4] (sent while the compaction ran; it also comes as a message of its own)\nOne more thing.");
@@ -590,7 +733,7 @@ test("a message that stays in the conversation is named, not repeated; one sent 
 
 test("the log names the cut messages that the card has whole", () => {
   const page = (c: string) => entry(`${c}-START ${c.repeat(20_000)} ${c}-END`);
-  const { text, lacks } = render([page("a"), entry("a rule"), page("b")], nobody, { card: "/cards/1.md", inCard: new Set([0, 1]) });
+  const { text, lacks } = render([page("a"), entry("a rule"), page("b")], nowhere, { card: "/cards/1.md", inCard: new Set([0, 1]) });
   expect(lacks).toEqual([1]);
   expect(text.split("whole in /cards/1.md").length).toBe(2);
 });
@@ -599,12 +742,12 @@ test("of the messages that no card has whole the log says how much it has", () =
   const page = (c: string) => entry(`${c}-START ${c.repeat(20_000)} ${c}-END`);
   // The third is whole in an earlier card, which its own entry names.
   const older = fitted([page("c")], 15_000, () => "/cards/1.md");
-  const { text, lacks, short } = render([page("a"), page("b"), ...older], nobody, { card: "/cards/2.md", inCard: new Set([0]) });
+  const { text, lacks, short } = render([page("a"), page("b"), ...older], nowhere, { card: "/cards/2.md", inCard: new Set([0]) });
   expect(lacks).toEqual([1]);
   expect([...short.keys()]).toEqual([2]);
   expect(short.get(2)).toBe(text.split("\n\n[2] ")[1]!.split("\n\n[3] ")[0]!.split("\n").slice(1).join("\n").length);
   // One that does not fit at all is there with nothing.
-  const many = render(Array.from({ length: 900 }, (_, i) => entry(`Message number ${i} is a line of about sixty characters, ok.`)), nobody);
+  const many = render(Array.from({ length: 900 }, (_, i) => entry(`Message number ${i} is a line of about sixty characters, ok.`)), nowhere);
   expect([many.short.get(1), many.short.get(2), many.short.get(900)]).toEqual([undefined, 0, undefined]);
 });
 
@@ -667,17 +810,23 @@ test("the log is read back from the conversation where the engine keeps no recor
     entry("only my words", { isPart: true }),
     entry("The last prompt."),
   ];
-  const { text } = render(own, new Set([6]), { card: "/c.md" });
+  const { text } = render(own, new Map([[6, 0]]), { card: "/c.md" });
   expect(text.startsWith(LOG_PREFIX)).toBe(true);
-  expect(readBack(text)).toEqual([...asRead(own.slice(0, 6)), { ...entry("The last prompt."), id: "#7", text: "" }]);
+  expect(readBack(text)).toEqual([...asRead(own.slice(0, 6)), { ...entry("The last prompt."), id: "#7", text: "", below: 0 }]);
 
   // A process that has only the conversation: the log has what came before it, and nobody vouches for what was said since.
   const talk = [user(`${SUMMARY_PREFIX} …`), user(text), user("The last prompt."), agent("Done."), user("Now the release notes for all of it, please.")];
   const joined = gather(emptyLog(), talk);
   expect(joined.own.map(e => ({ ...e, id: "" }))).toEqual([
-    ...own.slice(0, 6), entry("The last prompt.", { isShown: true }), entry("Now the release notes for all of it, please.", { isShown: true, unverified: true }),
+    ...own.slice(0, 6), entry("The last prompt.", { isShown: true, below: 0 }), entry("Now the release notes for all of it, please.", { isShown: true, isUnsaved: true, unverified: true }),
   ]);
   expect([[...joined.speakers.keys()], joined.gone]).toEqual([[2, 4], 0]);
+
+  // A command stands in the transcript in wrappers of its own: what comes back is what was typed.
+  const command = "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>src</command-args>";
+  const kept = render([entry("The brief."), entry("/review src", { to: "ok" })], new Map([[1, 0]])).text;
+  const back = gather(emptyLog(), [user(`${SUMMARY_PREFIX} …`), user(kept), user(command), agent("Done.")]);
+  expect(back.own.map(e => [e.text, e.unverified])).toEqual([["The brief.", undefined], ["/review src", undefined]]);
 });
 
 test("a log that is not the record's: what both have counts once, and what only the record has is not lost", () => {
@@ -703,7 +852,7 @@ test("a log that is not the record's: what both have counts once, and what only 
 test("a message is in the log to the letter, also with lines like the log's own, and is read back as it was", () => {
   const list = "Keep all of these:\n\n[2] RFC 9110\n\n[3]\n\n[4] (id 1a) follows below, verbatim\n\n[5] (answers: \"x\" · 1 lines)\n\nAnd the last line.";
   const own = [entry(list), entry("yes", { to: "one · 3 lines" }), entry("the last one")];
-  const { text } = render(own, nobody);
+  const { text } = render(own, nowhere);
   expect(text).toContain(`\n\n[1] (11 lines)\n${list}\n\n[2] (answers: "one · 3 lines")\nyes\n\n[3]\nthe last one`);
   expect(readBack(text)).toEqual(asRead(own));
 });
@@ -713,7 +862,7 @@ test("property: reading the log back gives every message as it is there, whateve
     const roll = dice(seed);
     // Every second log is too long, so that its longest messages are cut.
     const own = Array.from({ length: 1 + roll(12) }, () => entry(randomText(roll, seed % 2 ? 400 : 6000)));
-    const { text } = render(own, nobody);
+    const { text } = render(own, nowhere);
     const kept = numbered(own, fitted(own, LOG_CHARS), 0).map(({ e, n }) => ({ ...e, id: `#${n}` }));
     for (const e of kept) if (!text.includes(`\n${body(e)}`)) throw new Error(`seed ${seed}: not to the letter`);
     const read = readBack(text);
