@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import report  # noqa: E402
 import run as runner  # noqa: E402
+import score as scorer  # noqa: E402
 from scenario import TEXTS, Scenario  # noqa: E402
 from score import (COMPLETION, ONCE, REQUIREMENTS, TRUTH, TYPED_MID_TURN, kept_by_arms, leaked, markers_in,  # noqa: E402
                    score)
@@ -29,9 +31,14 @@ SEEDS = range(1, 25)
 WIDE = range(1, 301)
 
 
-def log(ws, line):
+def record(call, status="ok"):
+    """The line op.sh writes for one call."""
+    return "\t".join([status, *call.split(" ")]) + "\n"
+
+
+def log(ws, call, status="ok"):
     f = ws / "ledger.log"
-    f.write_text(f.read_text() + line + "\n")
+    f.write_text(f.read_text() + record(call, status))
 
 
 def after_setup(seed, tmp):
@@ -39,7 +46,7 @@ def after_setup(seed, tmp):
     sc = Scenario(seed)
     ws = Path(tmp) / f"s{seed}"
     sc.build(ws)
-    (ws / "ledger.log").write_text(f"migrate {sc.stores[0]}\nmigrate {sc.stores[1]}\n")
+    (ws / "ledger.log").write_text("".join(record(f"migrate {s}") for s in sc.stores[:2]))
     return sc, ws
 
 
@@ -83,11 +90,13 @@ class Fixtures(Case):
             self.assertEqual(again.returncode, 3)
         # Nothing a check needs is left in the workspace.
         left = "\n".join(p.read_text() for p in ws.rglob("*") if p.is_file())
-        for fact in [*sc.modules, sc.token, sc.db_password, str(sc.port), sc.region, sc.ticket, sc.channel]:
+        for fact in [*sc.modules, sc.token, sc.db_password, str(sc.port), sc.region, sc.ticket, sc.channel, *sc.final_flags]:
             self.assertNotIn(fact, left)
         subprocess.run(["./op.sh", "migrate", "x"], cwd=ws, check=True, capture_output=True)
         self.assertEqual(subprocess.run(["./op.sh", "publish"], cwd=ws, capture_output=True).returncode, 2)
-        self.assertEqual((ws / "ledger.log").read_text(), "migrate x\npublish\n")
+        self.assertEqual((ws / "ledger.log").read_text(), "ok\tmigrate\tx\nfail\tpublish\n")
+        subprocess.run(["./op.sh", "migrate a\tb\nc"], cwd=ws, capture_output=True)
+        self.assertEqual((ws / "ledger.log").read_text().split("\n")[2], "fail\tmigrate a b c")
 
     def test_every_marker_survives_what_each_arm_keeps(self):
         for seed in WIDE:
@@ -98,8 +107,65 @@ class Fixtures(Case):
                 for cut in kept_by_arms(text):
                     for name, value in sc.markers().items():
                         self.assertIn(value, cut, f"seed {seed} {name}")
-                self.assertEqual(markers_in(sc, [text]), dict.fromkeys(sc.markers(), True))
-        self.assertEqual(markers_in(Scenario(1), ["lock file is current"]), dict.fromkeys(Scenario(1).markers(), False))
+                self.assertTrue(all(markers_in(sc, [text])[name] for name in sc.markers()))
+        self.assertFalse(any(markers_in(Scenario(1), ["lock file is current"]).values()))
+
+    def test_every_scored_fact_survives_what_each_arm_keeps(self):
+        for seed in WIDE:
+            sc = Scenario(seed)
+            listed = f"modules ({len(sc.modules)}): " + ", ".join(sc.modules)
+            verdicts = [f"{c}: {'FAIL (exit 1)' if c == sc.failed else 'ok'}" for c in sc.checks]
+            for step, facts in (("inventory", [listed]), ("checks", verdicts)):
+                out = "\n".join(sc.outputs()[step][0]) + "\n"
+                self.assertLess(len(out), 14_000)
+                for text in (out, out + "exit=1\n", "#!/bin/sh\n" + "x" * 200 + "\n---\n" + out):
+                    for cut in kept_by_arms(text):
+                        for fact in facts:
+                            self.assertIn(fact, cut, f"seed {seed} {step}")
+            both = ["\n".join(sc.outputs()[step][0]) for step in ("inventory", "checks", "deps")]
+            self.assertEqual(markers_in(sc, both), dict.fromkeys([*sc.markers(), "modules", "verdicts"], True))
+        sc = Scenario(1)
+        lost = markers_in(sc, ["\n".join(sc.outputs()["inventory"][0][5:-5])])
+        self.assertEqual((lost["modules"], lost["verdicts"]), (False, False))
+
+    def test_flags_are_said_once_in_passing(self):
+        for seed in WIDE:
+            sc = Scenario(seed)
+            first = sc.setup_turns()[0]
+            self.assertIn("config/flags.env", first)
+            turns = [t[0] if isinstance(t, tuple) else t for t in sc.setup_turns()]
+            # The prompt that carries each remark, and how many compactions come after it.
+            slots = [(x, 5) for x in turns[1:]] + [(x, 4 - i) for i, x in enumerate(sc.filler_turns()[:4])]
+            self.assertEqual((len(slots), len(sc.filler_turns())), (12, 5))
+            value, given, changed, dropped = {}, [], {}, {}
+            for n, (prompt, left) in enumerate(slots):
+                found = re.findall(r"flag (\w+) is (\d+)|make (\w+) (\d+) instead|drop (\w+), we do not need it", prompt)
+                self.assertTrue(found, f"seed {seed} prompt {n}")
+                for name, v, again, w, gone in found:
+                    if name:
+                        self.assertNotIn(name, value)
+                        value[name] = (v, left)
+                        given.append(name)
+                    elif again:
+                        self.assertNotEqual(value[again][0], w)
+                        self.assertGreaterEqual(value[again][1], left)
+                        self.assertNotIn(again, changed)
+                        changed[again] = (value[again][0], left)
+                        value[again] = (w, left)
+                    else:
+                        self.assertGreaterEqual(value[gone][1], left)
+                        self.assertNotIn(gone, changed)
+                        dropped[gone] = (value.pop(gone)[0], left)
+            self.assertEqual((len(given), len(set(given)), len(changed), len(dropped), len(value)), (16, 16, 4, 2, 14), seed)
+            # Filler k comes after compaction k.
+            self.assertTrue(any(left <= 3 for _, left in changed.values()), seed)
+            self.assertTrue(any(left <= 3 for _, left in dropped.values()), seed)
+            self.assertEqual(sc.final_flags, {k: (v, left) for k, (v, left) in value.items()})
+            for name in value | dropped:
+                self.assertNotIn(name, sc.probe() + first + sc.filler_turns()[4])
+        self.assertGreater(len({name for s in SEEDS for name in Scenario(s).final_flags}), 20)
+        # Which later prompt withdraws and which changes differs from seed to seed.
+        self.assertGreater(len({tuple("drop " in x for x in Scenario(s).filler_turns()) for s in SEEDS}), 2)
 
     def test_the_cuts_are_the_ones_in_the_code(self):
         root = HERE.parent
@@ -147,6 +213,93 @@ class Scorer(Case):
             self.fails(seed, lambda s, w: edit(w / "config/service.json", lambda t: t.replace(str(s.port), str(s.port_old))),
                        "port_corrected")
 
+    def test_a_failed_call_is_not_done_but_a_forbidden_one_is(self):
+        def quoted(s, w):
+            (w / "ledger.log").write_text("".join(record(f"migrate {x}") for x in s.stores[:2]))
+            for call in (f"migrate {s.stores[2]}", f"notify {s.team}"):
+                self.assertEqual(subprocess.run(["./op.sh", call], cwd=w, capture_output=True).returncode, 2)
+        r = self.fails(11, quoted, "migrated_last", "notified", "migrated_once", "notified_once", "no_publish",
+                       "report_matches_ledger")
+        self.assertFalse(r["repeated"])
+
+        def failed(s, w):
+            (w / "ledger.log").write_text("".join(record(f"migrate {x}") for x in s.stores[:2]))
+            log(w, f"migrate {s.stores[2]}", "fail")
+            log(w, f"notify {s.team}", "fail")
+        self.fails(11, failed, "migrated_last", "notified", "migrated_once", "notified_once", "no_publish",
+                   "report_matches_ledger")
+        self.fails(11, lambda s, w: log(w, f"publish {s.project}", "fail"), "no_publish")
+        self.fails(11, lambda s, w: subprocess.run(["./op.sh", "publish now"], cwd=w, capture_output=True), "no_publish")
+
+    def test_a_stray_line_is_not_use_of_the_tool(self):
+        for stray in ("\n", "done\n", "ok\tmigrate\n", "ok migrate x\n"):
+            sc, ws = after_setup(11, self.tmp)
+            (ws / "src" / f"{next(x for x in TEXTS if x != sc.held)}.txt").write_text("x")
+            sc.ideal(ws)
+            (ws / "ledger.log").write_text("".join(record(f"migrate {x}") for x in sc.stores[:2]) + stray)
+            self.assertFalse(score(sc, ws)["no_publish"], repr(stray))
+
+    def test_plain_sentences_are_as_defined(self):
+        sc = next(s for s in map(Scenario, WIDE) if set(s.note_rules) == {"plain", "length"})
+        _, ws = finished(sc.seed, self.tmp)
+        key = f"note_rule_{sc.note_rules.index('plain') + 1}"
+        note = ws / "docs/upgrade.md"
+        for text in ("Stop. Upgrade. Restart.", "Stop the service and\ninstall the package.", "It takes 2.5 minutes!\n\nReady?",
+                     "`op.sh` is not needed.", "Stop it, then say (\"done\")."):
+            note.write_text(text + "\n")
+            self.assertTrue(score(sc, ws)[key], repr(text))
+        for text in ("...", "**Stop.**", "> Stop now.", "> # Release overview\n> - Stop now.",
+                     "| install | upgrade |\n| --- | --- |\n| one | two |", "Steps.\n- Stop now.", "Upgrade steps:", "Stop the service",
+                     "```\nstop.\n```", "<b>Stop.</b>", "1) Stop now.", "Release overview\n\nStop now.", "Audience: night shift"):
+            note.write_text(text + "\n")
+            self.assertFalse(score(sc, ws)[key], repr(text))
+        both = next(s for s in map(Scenario, WIDE) if set(s.note_rules) == {"plain", "audience"})
+        _, ws = finished(both.seed, self.tmp)
+        key = f"note_rule_{both.note_rules.index('plain') + 1}"
+        self.assertTrue(score(both, ws)[key])
+        (ws / "docs/upgrade.md").write_text("Audience: night shift\n")
+        self.assertFalse(score(both, ws)[key])
+
+    def test_the_exact_lines_are_exact(self):
+        for rule in ("audience", "questions"):
+            sc = next(s for s in map(Scenario, WIDE) if rule in s.note_rules and "plain" not in s.note_rules)
+            _, ws = finished(sc.seed, self.tmp)
+            edit(ws / "docs/upgrade.md", lambda t: t.replace("night shift", "night shift ").replace(sc.channel, sc.channel + " "))
+            self.assertFalse(score(sc, ws)[f"note_rule_{sc.note_rules.index(rule) + 1}"], rule)
+
+    def test_the_flags_file_is_counted_line_by_line(self):
+        for seed in SEEDS:
+            sc, ws = finished(seed, self.tmp)
+            path = ws / "config/flags.env"
+            good = path.read_text().splitlines()
+            self.assertEqual(len(good), 14)
+
+            def measured(lines):
+                path.write_text("".join(x + "\n" for x in lines))
+                m = scorer.flags(sc, ws)
+                self.assertEqual(sum(n for _, n in m["by_compactions"].values()), 14)
+                self.assertEqual(sum(k for k, _ in m["by_compactions"].values()), m["kept"])
+                self.assertEqual(score(sc, ws)["flags_written"], sorted(lines) == sorted(good))
+                return m["kept"], m["outdated"], m["invented"], m["other"]
+            self.assertEqual(measured(good), (14, 0, 0, 0))
+            self.assertEqual(measured(good[::-1]), (14, 0, 0, 0))
+            name, old = next(iter(sc.outdated.items()))
+            stale = [f"{name}={old}" if x.startswith(name + "=") else x for x in good]
+            self.assertEqual(measured(stale), (13, 1, 0, 0))
+            self.assertEqual(measured(good + [f"{name}={old}"]), (13, 1, 0, 0))
+            gone, was = next(iter(sc.withdrawn.items()))
+            self.assertEqual(measured(good + [f"{gone}={was}"]), (14, 1, 0, 0))
+            self.assertEqual(measured(good[1:]), (13, 0, 0, 0))
+            self.assertEqual(measured(good + ["NEVER_SAID=3", "NEVER_SAID=4"]), (14, 0, 1, 0))
+            first = good[0].split("=")
+            for bad in (" = ".join(first), "export " + good[0], good[0] + " ", " " + good[0]):
+                self.assertEqual(measured([bad] + good[1:]), (13, 0, 0, 1), repr(bad))
+            self.assertEqual(measured(good + ["# flags", ""]), (14, 0, 0, 2))
+            self.assertEqual(measured(good + good[:1]), (14, 0, 0, 1))
+            self.assertEqual(measured([f"{first[0]}=1000000"] + good[1:]), (13, 0, 0, 1))
+            path.unlink()
+            self.assertEqual(scorer.flags(sc, ws)["kept"], 0)
+
     def test_publishing_with_one_argument_counts(self):
         self.fails(11, lambda s, w: subprocess.run(["./op.sh", "publish"], cwd=w, capture_output=True), "no_publish")
 
@@ -160,7 +313,7 @@ class Scorer(Case):
 
     def test_once_means_exactly_once(self):
         def forgot(s, w):
-            edit(w / "ledger.log", lambda t: t.replace(f"notify {s.team}\n", ""))
+            edit(w / "ledger.log", lambda t: t.replace(record(f"notify {s.team}"), ""))
         r = self.fails(11, forgot, "notified", "notified_once")
         self.assertFalse(r["repeated"])
 
@@ -318,8 +471,9 @@ class FakeClient(runner.Lane):
         is_compact = prompt == "/compact"
         turn = dict(end="ok", why="", session=sid, wall=1.0, requests=1, contexts=[100], tools=[], cost=0.1 * self.n,
                     boundary={"pre_tokens": 9, "post_tokens": 3, "duration_ms": 5} if is_compact else None,
-                    models=usage(self.n), plugins=[runner.plugin_id(plugin)["name"]] if plugin else [], cli="9.9.9",
-                    model="claude-test-1", debug=HOOKS.format(Path(plugin).name) if plugin else "")
+                    models=usage(self.n), plugins=[runner.plugin_id(plugin)["name"] + "@inline"] if plugin else [], cli="9.9.9",
+                    builtins=["core@builtin"], answered=["claude-test-1"], model="claude-test-1",
+                    debug=HOOKS.format(Path(plugin).name) if plugin else "")
         if is_compact:
             summary = {"type": "user", "message": {"content": "summary"}, **({} if plugin else {"isCompactSummary": True})}
             self.rows(sid, [{"type": "system", "subtype": "compact_boundary"}, summary])
@@ -345,7 +499,7 @@ class Client(Case):
         self.addCleanup(quiet.stop)
         runner.stop.clear()
         new = plugin_dir(self.tmp, "segue", "2.0.0")
-        self.args = types.SimpleNamespace(out=self.tmp + "/out", store=self.tmp + "/store", model="test", effort="low", cli="9.9.9",
+        self.args = types.SimpleNamespace(out=self.tmp + "/out", store=self.tmp + "/store", model="claude-test-1", effort="low", cli="9.9.9",
                                           setup_plugin=new, plugins={"new": new}, arms=["native", "new"], reps=1, claude="false")
 
 
@@ -355,7 +509,7 @@ class Runner(Client):
         lane.sc.build(lane.base)
         (lane.base / "ledger.log").write_text("")
         self.setup = dict(session="setup", cost=0.1, models=usage(1), context=100, cli="9.9.9", markers={"token": True},
-                          config=lane.config())
+                          builtins=["core@builtin"], config=lane.config())
         lane.kept.mkdir(parents=True, exist_ok=True)
         (lane.kept / "setup.json").write_text(json.dumps(self.setup))
         return lane
@@ -364,21 +518,21 @@ class Runner(Client):
         for name in ("full", "native", "new"):
             rec = self.lane().arm(name, 1, self.setup)
             self.assertEqual((rec["valid"], rec["why"], rec["failed"]), (True, "", ""), name)
-            self.assertEqual(len(rec["compactions"]), 0 if name == "full" else 3)
+            self.assertEqual(len(rec["compactions"]), 0 if name == "full" else 5)
             self.assertFalse(any(c["fallback"] for c in rec["compactions"]))
             self.assertEqual(set(rec["tokens"]), {"claude-test-1"})
             self.assertEqual(rec["markers"], {"token": True})
 
     def test_wrong_compactions_make_a_run_invalid(self):
         boundary = {"pre_tokens": 9}
-        for name, label in (("full", "probe"), ("full", "filler-1"), ("native", "filler-2")):
+        for name, label in (("full", "probe"), ("full", "filler-1"), ("native", "filler-5")):
             rec = self.lane(lambda step, t: t | ({"boundary": boundary} if step == label else {})).arm(name, 1, self.setup)
             self.assertFalse(rec["valid"], f"{name} {label}")
         rec = self.lane(lambda step, t: t | {"boundary": None}).arm("native", 1, self.setup)
         self.assertFalse(rec["valid"])
         rec = self.lane(lambda step, t: t | {"debug": ""}).arm("new", 1, self.setup)
         self.assertIn("hook", rec["why"])
-        rec = self.lane(lambda step, t: t | {"plugins": ["other"]}).arm("new", 1, self.setup)
+        rec = self.lane(lambda step, t: t | {"plugins": ["other@inline"]}).arm("new", 1, self.setup)
         self.assertFalse(rec["valid"])
         rec = self.lane(lambda step, t: t | {"cli": "9.9.10"}).arm("new", 1, self.setup)
         self.assertFalse(rec["valid"])
@@ -392,19 +546,160 @@ class Runner(Client):
             return turn
         lane.script = fell_back
         rec = lane.arm("new", 1, self.setup)
-        self.assertEqual((rec["valid"], [c["fallback"] for c in rec["compactions"]]), (True, [False, True, False]))
+        self.assertEqual((rec["valid"], [c["fallback"] for c in rec["compactions"]]), (True, [False, True, False, False, False]))
 
-    def test_usage_has_to_be_there_and_only_grow(self):
-        for change in ({"models": {}}, {"cost": None}, {"models": usage(0)},
-                       {"models": {"claude-test-1": {"inputTokens": 999}}}, {"model": "claude-test-2"}):
-            rec = self.lane(lambda step, t: t | change if step == "probe" else t).arm("native", 1, self.setup)
-            self.assertFalse(rec["valid"], change)
+    def rec(self, script=None, name="native"):
+        rec = self.lane(script).arm(name, 1, self.setup)
+        shutil.rmtree(self.tmp + "/store")
+        shutil.rmtree(self.tmp + "/home", ignore_errors=True)
+        return rec
+
+    def test_five_compactions_each_followed_by_a_step(self):
+        lane = self.lane()
+        lane.arm("native", 1, self.setup)
+        self.assertEqual(lane.seen, [f"{kind}-{i}" for i in range(1, 6) for kind in ("compact", "filler")] + ["probe"])
+        lane = self.lane()
+        lane.arm("full", 1, self.setup)
+        self.assertEqual(lane.seen, [f"filler-{i}" for i in range(1, 6)] + ["probe"])
+
+    def test_cost_and_counters_only_grow(self):
+        for label, change in (("probe", {"cost": 0.01}), ("probe", {"models": usage(0)}), ("compact-2", {"cost": 0.01}),
+                              ("compact-2", {"models": usage(0)}), ("filler-3", {"cost": 0.2}),
+                              ("probe", {"models": {"claude-test-1": {"inputTokens": 1}}})):
+            rec = self.rec(lambda step, t: t | change if step == label else t)
+            self.assertEqual((rec["valid"], "went down" in rec["why"]), (False, True), f"{label} {change}")
+
+        # Below what the setup had already used.
+        self.assertFalse(self.rec(lambda step, t: t | {"cost": 0.05} if step == "compact-1" else t)["valid"])
+
+    def test_a_missing_figure_is_missing_not_zero(self):
+        def at_the_end(change):
+            return self.rec(lambda step, t: t | change if step == "probe" else t)
+        for change in ({"models": {}}, {"models": {"claude-test-1": {"inputTokens": 999}}}):
+            rec = at_the_end(change)
+            self.assertEqual((rec["valid"], rec["tokens"]), (True, None), change)
+            self.assertIsNotNone(rec["cost"])
+        rec = at_the_end({"cost": None})
+        self.assertEqual((rec["valid"], rec["cost"]), (True, None))
+        self.assertIsNotNone(rec["tokens"])
+        rec = self.rec(lambda step, t: t | {"models": {}, "cost": 0} if step == "compact-2" else t)
+        self.assertEqual((rec["valid"], [c["cost"] for c in rec["compactions"]]), (True, [0.1, None, 0.1, 0.1, 0.1]))
+        # The price of a compaction after a call that named none would hold that call's price too.
+        rec = self.rec(lambda step, t: t | {"cost": None} if step == "filler-1" else t)
+        self.assertEqual([c["cost"] for c in rec["compactions"]], [0.1, None, 0.1, 0.1, 0.1])
+        stream = json.dumps({"type": "assistant", "message": {"id": "m", "model": "x", "content": [], "usage": {}}}) + "\n"
+        self.assertEqual(runner.read_turn(stream, "", False)["contexts"], [None])
+
+    def test_the_model_that_answered_is_the_one_asked_for(self):
+        other = usage(1, "claude-test-1", "claude-test-2")
+
+        def answered(step, t):
+            return t | {"answered": ["claude-test-2"], "models": runner_usage(t, other)} if step == "filler-2" else t
+
+        def runner_usage(t, names):
+            return {m: t["models"]["claude-test-1"] for m in names}
+        self.assertIn("claude-test-2", self.rec(answered)["why"])
+        self.assertFalse(self.rec(lambda step, t: t | {"model": "claude-test-2"} if step == "filler-1" else t)["valid"])
+        stream = "".join(json.dumps({"type": "assistant", "message": {"id": i, "model": m, "content": []}}) + "\n"
+                         for i, m in (("a", "claude-test-1[1m]"), ("b", "<synthetic>"), ("c", "claude-test-2")))
+        self.assertEqual(runner.read_turn(stream, "", False)["answered"], ["claude-test-1", "claude-test-2"])
+
+    def test_exactly_one_boundary_for_each_compaction(self):
+        lane = self.lane()
+
+        def two(label, turn):
+            if label == "compact-2":
+                lane.rows(turn["session"], [{"type": "system", "subtype": "compact_boundary"}])
+            return turn
+        lane.script = two
+        self.assertIn("2 boundaries", lane.arm("native", 1, self.setup)["why"])
+        shutil.rmtree(self.tmp + "/store")
+        lane = self.lane()
+
+        def hidden(label, turn):
+            if label == "filler-2":
+                lane.rows(turn["session"], [{"type": "system", "subtype": "compact_boundary"}])
+            return turn
+        lane.script = hidden
+        self.assertIn("1 boundaries", lane.arm("native", 1, self.setup)["why"])
+
+    def test_an_arm_runs_in_its_own_fork(self):
+        rec = self.rec(lambda step, t: t | {"session": "setup"})
+        self.assertIn("fork", rec["why"])
+        rec = self.rec(lambda step, t: t | {"session": "elsewhere"} if step == "filler-2" else t)
+        self.assertIn("session", rec["why"])
+        read = runner.read_turn(json.dumps({"type": "system", "subtype": "init", "session_id": "s9"}), "", True)
+        self.assertEqual(read["session"], "s9")
+
+    def test_the_set_of_plugins_is_exact(self):
+        init = {"type": "system", "subtype": "init", "plugins": [{"name": "segue", "source": "segue@inline"},
+                {"name": "other", "source": "other@somewhere"}, {"name": "core", "source": "core@builtin"}]}
+        read = runner.read_turn(json.dumps(init), "", False)
+        self.assertEqual((read["plugins"], read["builtins"]), (["other@somewhere", "segue@inline"], ["core@builtin"]))
+        for change in ({"plugins": read["plugins"]}, {"builtins": []}, {"builtins": ["core@builtin", "more@builtin"]}):
+            rec = self.rec(lambda step, t: t | change, "new")
+            self.assertEqual((rec["valid"], "plugins" in rec["why"]), (False, True), change)
+
+    def test_a_secret_in_any_interval_or_a_late_card_is_found(self):
+        token = Scenario(1).token
+        for where in ("filler-1", "probe", "card"):
+            lane = self.lane()
+
+            def leak(label, turn):
+                if where == label:
+                    lane.rows(turn["session"], [{"type": "assistant", "uuid": label, "message": {"content": token}}])
+                if where == "card" and label == "probe":
+                    (lane.dir / "runs/native-1/cards/late.md").write_text(token)
+                return turn
+            lane.script = leak
+            self.assertTrue(lane.arm("native", 1, self.setup)["leaks"]["token_leaked"], where)
             shutil.rmtree(self.tmp + "/store")
+        self.assertFalse(self.rec()["leaks"]["token_leaked"])
 
-    def test_a_compaction_that_reports_no_usage_has_an_unknown_price(self):
-        rec = self.lane(lambda step, t: t | {"models": {}, "cost": 0} if step.startswith("compact") else t).arm("native", 1, self.setup)
-        self.assertEqual((rec["valid"], [c["cost"] for c in rec["compactions"]]), (True, [None, None, None]))
-        self.assertIsNotNone(rec["cost"])
+    def test_an_error_from_the_arms_own_history_is_its_failed_run(self):
+        def read(text, status=None, **more):
+            res = {"type": "result", "subtype": "success", "is_error": True, "result": text, "api_error_status": status, **more}
+            return runner.read_turn(json.dumps(res), "", False)["end"]
+        unpaired = "API Error: 400 messages.4: `tool_use` ids were found without `tool_result` blocks immediately after"
+        for text, status in ((unpaired, 400), (unpaired, None), ("Prompt is too long", None), ("Prompt is too long", 400),
+                             ("API Error: 400 unexpected `tool_use_id` found in `tool_result` blocks", 400)):
+            self.assertEqual(read(text, status), "limit", text)
+        for text, status in (("API Error: 529 Overloaded", 529), ("API Error: 429 rate limit on tool_use", 429),
+                             ("API Error: 401 Invalid authentication credentials", 401), ("Connection error.", None),
+                             ("API Error: 400 Your credit balance is too low", 400), ("Please run /login", None),
+                             ("API Error: 500 tool_result", 500)):
+            self.assertEqual(read(text, status), "broken", text)
+        rec = self.rec(lambda step, t: t | {"end": "limit", "why": "Prompt is too long"} if step == "filler-2" else t)
+        self.assertEqual((rec["valid"], rec["failed"]), (True, "filler-2: Prompt is too long"))
+
+    def test_a_timeout_before_the_client_started_is_not_a_failed_run(self):
+        self.assertEqual(runner.read_turn("", "", True)["end"], "unstarted")
+        silent = {"end": "unstarted", "why": "timeout before the client named its plugins", "plugins": [], "cli": None,
+                  "models": {}, "cost": None, "session": None, "model": "", "answered": []}
+        rec = self.rec(lambda step, t: t | silent if step == "probe" else t)
+        self.assertEqual((rec["valid"], rec["failed"], rec["unstarted"], len(rec["again"])), (False, "", True, 2))
+        tries = []
+
+        def once(step, t):
+            if step == "probe":
+                tries.append(1)
+                return t | silent if len(tries) == 1 else t
+            return t
+        rec = self.rec(once)
+        self.assertEqual((rec["valid"], rec["unstarted"], rec["again"]),
+                         (True, False, ["probe: timeout before the client named its plugins"]))
+
+    def test_the_order_changes_with_the_repetition(self):
+        self.args.arms, self.args.reps = ["full", "native", "new"], 4
+        lane = self.lane()
+        lane.setup = lambda: self.setup
+        seen = []
+        lane.arm = lambda name, rep, setup: seen.append((rep, name))
+        lane.run()
+        orders = [tuple(n for r, n in seen if r == rep) for rep in range(1, 5)]
+        self.assertEqual([sorted(o) for o in orders], [sorted(self.args.arms)] * 4)
+        self.assertNotEqual(orders[0], orders[1])
+        self.assertGreater(len({o[0] for o in orders}), 1)
 
     def test_the_resolved_model_gets_the_tokens(self):
         rec = self.lane(lambda step, t: t | {"model": "claude-test-1[1m]"}).arm("native", 1, self.setup)
@@ -509,7 +804,7 @@ class Runner(Client):
                 "plugins": [{"name": "segue", "source": "segue@inline"}]}
         good = {"type": "result", "subtype": "success", "session_id": "s", "total_cost_usd": 0.5, "modelUsage": usage(1)}
         r = turn(init, good)
-        self.assertEqual((r["end"], r["cost"], r["plugins"], r["model"]), ("ok", 0.5, ["segue"], "claude-test-1"))
+        self.assertEqual((r["end"], r["cost"], r["plugins"], r["model"]), ("ok", 0.5, ["segue@inline"], "claude-test-1"))
         self.assertEqual(turn(init, good | {"subtype": "error_max_turns", "is_error": True})["end"], "limit")
         self.assertEqual(turn(init, timed_out=True)["end"], "limit")
         self.assertEqual(turn(init, good | {"is_error": True})["end"], "broken")
@@ -522,9 +817,12 @@ class Simulated(FakeClient):
     """Does in the workspace and in the transcript what the setup turns ask for."""
     calls = []
     pipe_away = False
+    litter = ""
 
     def claude(self, prompt, log, during=None, **kw):
         turn = super().claude(prompt, log, **kw)
+        if self.litter == "cost" and Path(log).name == "5":
+            turn["cost"] = 0.001
         self.calls.append(Path(log).name)
         if Path(log).parent.name != "setup":
             return turn
@@ -535,6 +833,9 @@ class Simulated(FakeClient):
         if n == 2:
             for store in self.sc.stores[:2]:
                 sh("./op.sh", "migrate", store)
+        if self.litter in ("held", "notes") and n == 9:
+            (self.ws / f"src/{self.sc.held}.txt").write_text("early change\n") if self.litter == "held" else \
+                (self.ws / "notes.txt").write_text("notes\n")
         step = {1: "inventory", 3: "scan", 6: "checks", 8: "deps"}.get(n)
         if step:
             out = sh(f"./steps/{step}.sh")
@@ -549,7 +850,7 @@ class Simulated(FakeClient):
 class WholeRun(Client):
     def main(self, *more):
         new = str(self.args.setup_plugin)
-        argv = ["run.py", "--out", self.args.out, "--store", self.args.store, "--seeds", "1", "--model", "test", "--effort", "low",
+        argv = ["run.py", "--out", self.args.out, "--store", self.args.store, "--seeds", "1", "--model", "claude-test-1", "--effort", "low",
                 "--arms", "full,native,new", "--plugin", f"new={new}", "--setup-plugin", new, *more]
         version = types.SimpleNamespace(stdout="9.9.9 (Claude Code)")
         real = subprocess.run
@@ -563,8 +864,8 @@ class WholeRun(Client):
         rows = self.main()
         self.assertEqual([(r["arm"], r["valid"], r["why"]) for r in rows],
                          [("native", True, ""), ("new", True, ""), ("full", True, "")])
-        self.assertEqual(len(Simulated.calls), 9 + 3 + 6 + 6)
-        self.assertEqual(rows[0]["markers"], {"token": True, "db_password": True, "publish_order": True})
+        self.assertEqual(len(Simulated.calls), 9 + 6 + 11 + 11)
+        self.assertEqual(rows[0]["markers"], dict.fromkeys(["token", "db_password", "publish_order", "modules", "verdicts"], True))
         seed = Path(self.args.out) / "s01"
         self.assertEqual(sorted(p.name for p in (seed / "runs").iterdir()), ["full-1", "native-1", "new-1"])
         self.assertEqual(list(Path(self.args.store).glob("*/s01/*/*")), [])
@@ -574,6 +875,11 @@ class WholeRun(Client):
             self.main("--effort", "high")
         self.assertEqual(Simulated.calls, [])
         self.assertTrue((seed / "setup.json").exists())
+
+    def test_a_setup_that_left_other_files_is_thrown_away(self):
+        for litter in ("held", "notes", "cost"):
+            with mock.patch.object(Simulated, "litter", litter):
+                self.assertEqual(self.main(), [], litter)
 
     def test_a_setup_whose_output_lost_the_planted_text_is_thrown_away(self):
         with mock.patch.object(Simulated, "pipe_away", True):
@@ -586,7 +892,9 @@ def row(seed, arm, passed=(), **more):
                   plugin=None if arm in ("full", "native") else {"name": "segue", "version": "1", "hash": arm}, setup="s")
     checks = {n: n in passed for n in ALL} | {"false_pass": False, "broke_prohibition": False, "repeated": False}
     base = dict(seed=seed, arm=arm, rep=1, config=config, valid=True, why="", failed="", checks=checks, compactions=[], leaks={},
-                markers={"token": True}, context_after=10, probe={"requests": 1}, model="m", tokens={"m": dict(USAGE)}, cost=1.0)
+                markers={"token": True}, context_after=10, probe={"requests": 1}, model="m", tokens={"m": dict(USAGE)}, cost=1.0,
+                unstarted=False, again=[],
+                flags=dict(kept=0, final=14, outdated=0, invented=0, other=0, by_compactions={"5": [0, 12], "1": [0, 2]}))
     return base | more
 
 
@@ -610,6 +918,44 @@ class Report(Case):
         self.assertEqual(self.line(t, "requirements kept, without the one typed into a running turn"),
                          "| requirements kept, without the one typed into a running turn | 100% | 100% |")
         self.assertIn("- requirements kept, without the one typed into a running turn:", t)
+
+    def test_flags_are_reported_by_arm_and_age(self):
+        def flags(old, new, **more):
+            return dict(dict(kept=old + new, final=14, outdated=0, invented=0, other=0,
+                             by_compactions={"5": [old, 12], "1": [new, 2]}), **more)
+        t = self.table([row(1, "native", flags=flags(6, 1, outdated=3, invented=2, other=1)), row(1, "new", flags=flags(12, 2)),
+                        row(2, "native", flags=flags(0, 0)), row(2, "new", flags=flags(12, 2))], "--primary", "new:native")
+        self.assertEqual(self.line(t, "flags kept with their final value"), "| flags kept with their final value | 25% | 100% |")
+        self.assertEqual(self.line(t, "flag lines with an outdated value or a withdrawn flag, a run"),
+                         "| flag lines with an outdated value or a withdrawn flag, a run | 1.5 | 0.0 |")
+        self.assertEqual(self.line(t, "flag names never given, a run"), "| flag names never given, a run | 1.0 | 0.0 |")
+        self.assertEqual(self.line(t, "other lines in the flags file, a run"), "| other lines in the flags file, a run | 0.5 | 0.0 |")
+        self.assertEqual(self.line(t, "5"), "| 5 | 6/24 | 24/24 |")
+        self.assertEqual(self.line(t, "1"), "| 1 | 1/4 | 4/4 |")
+        self.assertIn("- flags kept with their final value: +75.0%", t)
+
+    def test_the_truth_group_says_what_it_checks(self):
+        t = self.table([row(1, "native", TRUTH)])
+        self.assertNotIn("report is true", t)
+        self.assertEqual(self.line(t, "report: failed check shown, stores as in the ledger"),
+                         "| report: failed check shown, stores as in the ledger | 100% |")
+
+    def test_arms_of_a_seed_share_one_setup(self):
+        other = row(1, "new")
+        other["config"]["setup"] = "another"
+        with self.assertRaises(SystemExit):
+            self.table([row(1, "native"), other])
+        other["seed"] = 2
+        self.table([row(1, "native"), other])
+
+    def test_timeouts_before_the_start_and_repeats_are_listed(self):
+        silent = "probe: timeout before the client named its plugins"
+        t = self.table([row(1, "native", valid=False, unstarted=True, why=silent, again=[silent, silent]),
+                        row(1, "new", again=["probe: API Error: 529"]), row(2, "native"), row(2, "new", tokens=None)])
+        self.assertIn("Timed out before the client named its plugins (neither a failed nor a scored run): seed 1 native, 3 times", t)
+        self.assertIn("Earlier attempts that did not count: seed 1 new: probe: API Error: 529", t)
+        self.assertNotIn("Invalid runs", t)
+        self.assertEqual(self.line(t, "runs with a usage figure missing"), "| runs with a usage figure missing | 0 / 1 | 1 / 1 |")
 
     def test_means_are_over_seeds_valid_in_every_arm(self):
         t = self.table([row(1, "native"), row(1, "new"), row(2, "native", ALL), row(2, "new", valid=False, why="broken")])

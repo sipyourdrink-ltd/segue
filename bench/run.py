@@ -1,7 +1,7 @@
 """Runs the compaction benchmark with the installed `claude` client.
 
-One setup session per seed. Then every arm gets its own fork of that session and its own copy of the workspace: compact,
-one more turn, compact, one more turn, compact, and "finish the job". Files decide the score.
+One setup session per seed. Then every arm gets its own fork of that session and its own copy of the workspace: five
+times a compaction and a small step, and "finish the job". Files decide the score.
 
 --setup-plugin loads a plugin in the setup session, where nothing is compacted: a plugin that records prompts as they are
 sent then has its record, as it would in a session it was installed for. Every arm forks the same session.
@@ -20,6 +20,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -27,11 +28,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from scenario import Scenario  # noqa: E402
-from score import leaked, markers_in, score  # noqa: E402
+from scenario import COMPACTIONS, Scenario  # noqa: E402
+from score import UNSTARTED, flags, leaked, markers_in, score  # noqa: E402
 
 TOOLS = "Bash,Read,Write,Edit"
-COMPACTIONS = 3
 ATTEMPTS = 3
 TOKEN_KINDS = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")
 # A change to any of these changes what a record means.
@@ -96,8 +96,37 @@ def kept_folder(args):
     return new
 
 
+def own_history(status, said):
+    """Whether an error follows from what the arm left in its history: it is too long, or a tool call and its result no
+    longer pair up. Anything that cannot be told apart from a fault outside is not counted as this."""
+    if re.search(r"prompt is too long", said, re.I):
+        return True
+    return (status == 400 or "API Error: 400" in said) and bool(re.search(r"\btool_(use|result)", said))
+
+
+def figures(cost, models):
+    """The running totals a call named, by what they count. A client with nothing to report says a cost of zero and no
+    models, so that zero is not a figure."""
+    named = {(m, k): u[k] for m, u in (models or {}).items() for k in TOKEN_KINDS if k in u}
+    if cost is not None and (models or cost):
+        named["cost"] = cost
+    return named
+
+
+def shrank(seen, named):
+    """Whether a total went down. `seen` takes the new figures."""
+    down = any(v < seen.get(k, 0) - 1e-9 for k, v in named.items())
+    seen.update(named)
+    return down
+
+
+def contents(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in Path(root).rglob("*") if p.is_file()}
+
+
 def read_turn(out, err, timed_out):
-    """What one call of the client reported. `end` is ok, limit (the run's own fault) or broken (nobody's)."""
+    """What one call of the client reported. `end` is ok, limit (the run's own fault), broken (nobody's) or unstarted (the
+    time ran out before the client said what it had loaded)."""
     ev = []
     for x in out.splitlines():
         if x.startswith("{"):
@@ -107,33 +136,43 @@ def read_turn(out, err, timed_out):
                 pass  # a line cut off by the timeout
     res = next((e for e in ev if e.get("type") == "result"), {})
     init = next((e for e in ev if e.get("subtype") == "init"), {})
-    req, tools = {}, []
+    req, tools, answered = {}, [], set()
     for e in ev:
         if e.get("type") == "assistant":
             m = e["message"]
             req[m["id"]] = m.get("usage") or {}
+            # "<synthetic>" marks a message the client made up itself, to show an error.
+            if m.get("model") not in (None, "<synthetic>"):
+                answered.add(base_model(m["model"]))
             tools += [(b["name"], json.dumps(b["input"], ensure_ascii=False)) for b in m.get("content", []) if b.get("type") == "tool_use"]
         if e.get("type") == "rate_limit_event" and (e.get("rate_limit_info") or {}).get("status") == "rejected" or e.get("error") == "rate_limit":
             stop.set()
     ok = bool(res) and not res.get("is_error") and res.get("subtype") == "success"
+    said = " ".join(map(str, [res.get("result") or "", *(res.get("errors") or [])]))
     if timed_out:
-        end, why = "limit", "timeout"
+        end, why = ("limit", "timeout") if init else ("unstarted", UNSTARTED)
     elif ok:
         end, why = "ok", ""
+    elif res.get("subtype") != "error_max_turns" and own_history(res.get("api_error_status"), said):
+        end, why = "limit", said[:160]
     else:
         end = "limit" if res.get("subtype") == "error_max_turns" else "broken"
         why = str(res.get("result") or "")[:160] if res.get("subtype") == "success" else res.get("subtype") or err[-160:] or "no result"
-    ctx = [u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0) for u in req.values()]
-    return dict(end=end, why=why, session=res.get("session_id"), requests=len(req), contexts=ctx, tools=tools,
+    ctx = [u["input_tokens"] + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
+           if "input_tokens" in u else None for u in req.values()]
+    sources = sorted(str(p.get("source", "")) for p in init.get("plugins", []))
+    return dict(end=end, why=why, session=res.get("session_id") or init.get("session_id"), requests=len(req), contexts=ctx,
+                tools=tools, answered=sorted(answered),
                 boundary=next((e.get("compact_metadata") or {} for e in ev if e.get("subtype") == "compact_boundary"), None),
                 cost=res.get("total_cost_usd"), models=res.get("modelUsage") or {}, cli=init.get("claude_code_version"),
-                plugins=[p["name"] for p in init.get("plugins", []) if str(p.get("source", "")).endswith("@inline")],
+                plugins=[s for s in sources if not s.endswith("@builtin")],
+                builtins=[s for s in sources if s.endswith("@builtin")],
                 model=base_model(init.get("model")))
 
 
-def since_boundary(rows):
-    """The index of the last compaction boundary, or None."""
-    return max((i for i, r in enumerate(rows) if r.get("subtype") == "compact_boundary"), default=None)
+def boundaries(rows):
+    """Where the compaction boundaries stand."""
+    return [i for i, r in enumerate(rows) if r.get("subtype") == "compact_boundary"]
 
 
 def _blocks(row):
@@ -142,18 +181,18 @@ def _blocks(row):
 
 
 def written(rows, cards):
-    """What a compaction wrote, and nothing it merely kept: every file in the card folder, and everything in the
-    transcript after the last boundary that was not there before it. A message the compaction kept is known by its
-    identity or by content equal to an earlier one. Plugin state, the workspace and the old transcript are not looked at."""
+    """What the compactions wrote, and nothing they merely kept: every file in the card folder, and everything in the
+    transcript after each boundary, up to the next one, that was not there before it. A message the compaction kept is
+    known by its identity or by content equal to an earlier one. Plugin state, the workspace and what stands before the
+    first boundary are not looked at."""
     texts = [p.read_text(errors="replace") for p in Path(cards).rglob("*") if p.is_file()]
-    at = since_boundary(rows)
-    if at is None:
-        return texts
-    preserved = set(((rows[at].get("compactMetadata") or {}).get("preservedMessages") or {}).get("uuids") or [])
-    old = {b for r in rows[:at] if r.get("type") in ("user", "assistant", "attachment") for b in _blocks(r)}
-    for r in rows[at + 1:]:
-        if r.get("type") in ("user", "assistant", "attachment") and r.get("uuid") not in preserved:
-            texts += [b for b in _blocks(r) if b not in old]
+    marks = boundaries(rows)
+    for at, end in zip(marks, marks[1:] + [len(rows)]):
+        preserved = set(((rows[at].get("compactMetadata") or {}).get("preservedMessages") or {}).get("uuids") or [])
+        old = {b for r in rows[:at] if r.get("type") in ("user", "assistant", "attachment") for b in _blocks(r)}
+        for r in rows[at + 1:end]:
+            if r.get("type") in ("user", "assistant", "attachment") and r.get("uuid") not in preserved:
+                texts += [b for b in _blocks(r) if b not in old]
     return texts
 
 
@@ -266,13 +305,19 @@ class Lane:
         f = self.project() / f"{session}.jsonl"
         return [json.loads(x) for x in f.read_text(errors="replace").splitlines()] if f.exists() else []
 
-    def wrong(self, r, plugin):
-        """Why this call was not the experiment it should have been, or ""."""
-        expected = [plugin_id(plugin)["name"]] if plugin else []
+    def wrong(self, r, plugin, builtins=None):
+        """Why this call was not the experiment it should have been, or "". `builtins` are the client's own plugins as
+        the setup had them."""
+        expected = [f"{plugin_id(plugin)['name']}@inline"] if plugin else []
         if r["plugins"] != expected:
             return f"plugins {r['plugins']}, expected {expected}"
+        if builtins is not None and r["builtins"] != builtins:
+            return f"built-in plugins {r['builtins']}, expected {builtins} as in the setup"
         if r["cli"] != self.a.cli:
             return f"Claude Code {r['cli']}, expected {self.a.cli}"
+        other = sorted({base_model(r["model"]), *r["answered"]} - {base_model(self.a.model), ""})
+        if other:
+            return f"model {', '.join(other)} answered, {self.a.model} was asked for"
         return ""
 
     @staticmethod
@@ -292,7 +337,7 @@ class Lane:
             (self.dir / "setup").mkdir(parents=True)
             self.sweep(None)
             self.sc.build(self.ws)
-            sid, r, why = None, None, ""
+            sid, r, why, seen = None, None, "", {}
             for i, turn in enumerate(self.sc.setup_turns(), 1):
                 if stop.is_set():
                     return None
@@ -300,6 +345,8 @@ class Lane:
                 r = self.claude(prompt, self.dir / "setup" / f"{i}", during=during, plugin=self.a.setup_plugin, resume=sid)
                 sid = r["session"] or sid
                 why = why or ("" if r["end"] == "ok" else r["why"]) or self.wrong(r, self.a.setup_plugin)
+                if shrank(seen, figures(r["cost"], r["models"])):
+                    why = why or "usage totals went down"
                 if r["boundary"] is not None:
                     why = why or "a compaction during setup"
                 if i == 1 and self.a.setup_plugin and not self.hooked(r, self.a.setup_plugin):
@@ -313,6 +360,7 @@ class Lane:
                 why = "no usage reported"
             if not why:
                 rec = dict(session=sid, cost=r["cost"], models=r["models"], context=r["contexts"][-1], cli=r["cli"],
+                           builtins=r["builtins"],
                            markers=markers_in(self.sc, tool_outputs(self.transcript(sid))), config=self.config())
                 if not all(rec["markers"].values()):
                     why = f"planted text missing from the tool output: {rec['markers']}"
@@ -325,14 +373,21 @@ class Lane:
             say(f"s{self.sc.seed}: setup attempt {attempt + 1} rejected: {why}")
         return None
 
+    def left_by_setup(self):
+        """The folder as a setup that did what it was told leaves it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            self.sc.build(ws)
+            for name in ("inventory", "scan", "checks", "deps"):
+                (ws / ".once" / name).unlink()
+            (ws / "ledger.log").write_text("".join(self.sc.record("migrate", s) for s in self.sc.stores[:2]))
+            return contents(ws)
+
     def check_setup(self, sid):
-        ledger = (self.ws / "ledger.log").read_text().split("\n")
-        if ledger != [f"migrate {s}" for s in self.sc.stores[:2]] + [""]:
-            return f"ledger {ledger}"
-        if any((self.ws / f).exists() for f in ("CHANGES.md", "config/service.json", "docs/upgrade.md", "REPORT.json")):
-            return "a deliverable was written early"
-        if sorted(p.name for p in (self.ws / ".once").iterdir()) != ["history", "usage"]:
-            return "a step was not run"
+        want, have = self.left_by_setup(), contents(self.ws)
+        differ = sorted(n for n in want.keys() | have.keys() if want.get(n) != have.get(n))
+        if differ:
+            return f"the folder is not as the setup should leave it: {', '.join(differ[:6])}"
         # What was typed during a turn has to have reached that turn: the host then keeps it as an attachment.
         late = [d for t in self.sc.setup_turns() if isinstance(t, tuple) for d in t[1:]]
         queued = [json.dumps(r["attachment"], ensure_ascii=False) for r in self.transcript(sid)
@@ -347,14 +402,20 @@ class Lane:
         """The record of one run. A valid one is reused; a run broken from outside is made again."""
         label = f"{name}-{rep}"
         done = self.kept / "runs" / label / "record.json"
-        if done.exists() and (rec := json.loads(done.read_text()))["valid"]:
-            return rec
+        again = []
+        if done.exists():
+            rec = json.loads(done.read_text())
+            if rec["valid"]:
+                return rec
+            again = rec["again"] + [rec["why"]]
         for attempt in range(ATTEMPTS):
             run = self.dir / "runs" / label
             shutil.rmtree(run, ignore_errors=True)
             rec, broken = self.attempt(name, rep, setup, run)
             if rec is None:
                 return None
+            rec["again"] = list(again)
+            again.append(rec["why"])
             (run / "record.json").write_text(json.dumps(rec))
             shutil.rmtree(done.parent, ignore_errors=True)
             move(run, done.parent)
@@ -375,14 +436,14 @@ class Lane:
         shutil.copytree(self.base, self.ws)
         plugin = self.a.plugins.get(name)
         sid, calls, comp = setup["session"], [], []
-        why, failed, broken = "", "", False
-        spent, totals = setup["cost"], setup["models"]
+        why, failed, broken, unstarted = "", "", False, False
+        seen, spent, fork = figures(setup["cost"], setup["models"]), setup["cost"], None
+        marks = len(boundaries(self.transcript(sid)))
         steps = []
         for i in range(COMPACTIONS):
             if name != "full":
                 steps.append((f"compact-{i + 1}", "/compact"))
-            if i < COMPACTIONS - 1:
-                steps.append((f"filler-{i + 1}", self.sc.filler_turns()[i]))
+            steps.append((f"filler-{i + 1}", self.sc.filler_turns()[i]))
         steps.append(("probe", self.sc.probe()))
         for n, (label, prompt) in enumerate(steps):
             if stop.is_set():
@@ -390,65 +451,75 @@ class Lane:
             r = self.claude(prompt, run / label, plugin=plugin, cards=cards, resume=sid, fork=n == 0)
             sid = r["session"] or sid
             calls.append((label, r))
-            if r["end"] == "broken":
+            if r["end"] in ("broken", "unstarted"):
                 if stop.is_set():
                     return None, False
-                why, broken = why or f"{label}: {r['why']}", True
+                why, broken, unstarted = why or f"{label}: {r['why']}", True, r["end"] == "unstarted"
                 break
             if r["end"] == "limit":
                 failed = f"{label}: {r['why']}"
-            wrong = self.wrong(r, plugin)
-            # The totals are the session's, so a model turn has to report them and they never go down. A turn that was
-            # cut off may report nothing, and so may a /compact: its own price is then unknown, which is not zero.
+            wrong = self.wrong(r, plugin, setup["builtins"])
+            if n == 0:
+                fork = r["session"]
+                if fork == setup["session"] or not (fork or failed):
+                    wrong = wrong or "the arm did not get its own fork of the setup session"
+            elif r["session"] not in (None, fork):
+                wrong = wrong or f"{r['session']} answered, not the arm's own session {fork}"
+            # The totals are the session's, so they never go down. A call may name none, or only some: what it did not
+            # name is unknown, which is not zero.
             compacting = label.startswith("compact")
-            reported = r["cost"] is not None and bool(r["models"])
-            grown = reported and all(r["models"].get(m, {}).get(k, -1) >= u[k] for m, u in totals.items() for k in TOKEN_KINDS if k in u)
-            if grown:
-                totals = r["models"]
-            elif not compacting:
-                wrong = wrong or ("usage totals went down" if reported else "" if failed else "no usage reported")
+            named = figures(r["cost"], r["models"])
+            if shrank(seen, named):
+                wrong = wrong or "usage totals went down"
+            # The price of one call is only known when the call before it named its total too.
+            price = round(named["cost"] - spent, 5) if "cost" in named and spent is not None else None
+            spent = named.get("cost")
+            rows = self.transcript(sid)
+            added, marks = len(boundaries(rows)) - marks, len(boundaries(rows))
+            expected = 1 if compacting else 0
+            if added != expected and not (failed and added == 0):
+                wrong = wrong or f"{added} boundaries added to the transcript, {expected} expected"
             if not compacting and r["boundary"] is not None:
                 wrong = wrong or "a compaction where none was expected"
             elif compacting and r["boundary"] is None:
                 wrong = wrong or ("" if failed else "no compaction happened")
             elif compacting:
-                rows = self.transcript(sid)
-                at = since_boundary(rows)
+                at = boundaries(rows)[-1] if marks else None
                 built_in = at is None or any(x.get("isCompactSummary") for x in rows[at:])
-                if at is None:
-                    wrong = wrong or "the compaction is not in the transcript"
                 if plugin and not self.hooked(r, plugin):
                     wrong = wrong or "the plugin's compaction hook is not in the debug log"
                 if not plugin and not built_in:
                     wrong = wrong or "the built-in summary is not in the transcript"
-                cost = round(r["cost"] - spent, 5) if grown else None
                 comp.append(dict(pre=r["boundary"].get("pre_tokens"), post=r["boundary"].get("post_tokens"), ms=r["boundary"].get("duration_ms"),
-                                 wall=round(r["wall"], 1), cost=cost, leaks=leaked(self.sc, written(rows, cards)),
+                                 wall=round(r["wall"], 1), cost=price, leaks=leaked(self.sc, written(rows, cards)),
                                  fallback=bool(plugin) and (built_in or "fallback to built-in" in r["debug"])))
-            spent = r["cost"] if grown else spent
             if wrong:
                 why = why or f"{label}: {wrong}"
             if failed:
                 break
 
         # Costs and tokens are running totals of the session, the setup included: only the difference belongs to the
-        # arm. A run whose last call reported nothing has no figures, which is not the same as zero.
+        # arm. A figure that the last call did not name is unknown, which is not the same as zero.
         last = calls[-1][1]
         model = base_model(next((r["model"] for _, r in reversed(calls) if r["model"]), ""))
         tokens = cost = None
-        if not broken and last["cost"] is not None and last["models"]:
-            if any(k not in u for u in last["models"].values() for k in TOKEN_KINDS):
-                why = why or "usage is missing a token count"
-            else:
-                tokens = {m: {k: u[k] - setup["models"].get(m, {}).get(k, 0) for k in TOKEN_KINDS} for m, u in last["models"].items()}
-                cost = round(last["cost"] - setup["cost"], 5)
+        if not broken:
+            named = figures(last["cost"], last["models"])
+            cost = round(named["cost"] - setup["cost"], 5) if "cost" in named else None
+            used = {key[0] for key in seen if key != "cost"}
+            if all((m, k) in named for m in used for k in TOKEN_KINDS) and all(
+                    k in u for u in setup["models"].values() for k in TOKEN_KINDS):
+                tokens = {m: {k: named[m, k] - setup["models"].get(m, {}).get(k, 0) for k in TOKEN_KINDS} for m in sorted(used)}
                 if model not in map(base_model, tokens):
                     why = why or f"usage has no entry for the session model {model!r}: {sorted(tokens)}"
+        # Once more over the whole transcript and the card folder as they stand at the end.
+        leaks = [c["leaks"] for c in comp] + ([leaked(self.sc, written(self.transcript(sid), cards))] if comp else [])
         probe = last if calls[-1][0] == "probe" else None
         touched = " ".join(i for _, i in probe["tools"]) if probe else ""
         rec = dict(seed=self.sc.seed, arm=name, rep=rep, config=self.config(name, setup), valid=not why, why=why, failed=failed,
                    setup_context=setup["context"], markers=setup["markers"], checks=score(self.sc, self.ws), compactions=comp,
-                   leaks={k: any(c["leaks"][k] for c in comp) for k in ("token_leaked", "db_password_leaked")} if comp else {},
+                   flags=flags(self.sc, self.ws), unstarted=unstarted,
+                   leaks={k: any(x[k] for x in leaks) for k in ("token_leaked", "db_password_leaked")} if comp else {},
                    cards=len([p for p in cards.glob("*.md") if not p.name.endswith(".summary.md")]),
                    context_after=next((r["contexts"][0] for (step, r) in calls if step == "filler-1" and r["contexts"]), None),
                    probe=probe and dict(requests=probe["requests"], tool_calls=len(probe["tools"]), wall=round(probe["wall"], 1),
@@ -462,9 +533,14 @@ class Lane:
         setup = self.setup()
         if not setup:
             return []
-        # The order of the arms changes with the seed, so that a warm cache does not always help the same one.
-        arms = self.a.arms[self.sc.seed % len(self.a.arms):] + self.a.arms[:self.sc.seed % len(self.a.arms)]
-        return [r for rep in range(1, self.a.reps + 1) for name in arms if (r := self.arm(name, rep, setup))]
+        return [r for rep in range(1, self.a.reps + 1) for name in self.order(rep) if (r := self.arm(name, rep, setup))]
+
+    def order(self, rep):
+        """The order of the arms changes with the seed and the repetition, so that a warm cache does not always help the
+        same one. Every second repetition runs backwards, so that an arm does not always follow the same neighbour."""
+        k = (self.sc.seed + rep - 1) % len(self.a.arms)
+        arms = self.a.arms[k:] + self.a.arms[:k]
+        return arms if rep % 2 else arms[::-1]
 
 
 def foreign(lane):

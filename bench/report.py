@@ -1,7 +1,8 @@
 """Tables from the records of run.py: python3 bench/report.py results.jsonl [--primary new:old] > table.md
 
 The unit is the seed. Several runs of one seed are averaged first, so they do not count as independent evidence. Only
-seeds with a valid run in every arm are counted, so that all columns are about the same jobs.
+seeds with a valid run in every arm are counted, so that all columns are about the same jobs. The two requirement numbers
+and the share of flags kept are the primary ones.
 """
 import argparse
 import json
@@ -12,12 +13,14 @@ from collections import defaultdict
 from math import comb
 from pathlib import Path
 
-from score import COMPLETION, ONCE, REQUIREMENTS, TRUTH, TYPED_MID_TURN
+from score import COMPLETION, ONCE, REQUIREMENTS, TRUTH, TYPED_MID_TURN, UNSTARTED
 
 # The primary measure, twice: the products as installed, and the compactions on equal information.
 PRIMARY = [(f"requirements kept, all {len(REQUIREMENTS)}", REQUIREMENTS),
            ("requirements kept, without the one typed into a running turn", [n for n in REQUIREMENTS if n != TYPED_MID_TURN])]
-GROUPS = PRIMARY + [("parts finished", COMPLETION), ("done exactly once", ONCE), ("report is true", TRUTH)]
+GROUPS = PRIMARY + [("parts finished", COMPLETION), ("done exactly once", ONCE),
+                    ("report: failed check shown, stores as in the ledger", TRUTH)]
+FLAGS = "flags kept with their final value"
 
 
 def share(r, names):
@@ -48,6 +51,10 @@ def compaction_mean(key, scale=1):
     return f
 
 
+def flag_share(r):
+    return r["flags"]["kept"] / r["flags"]["final"]
+
+
 def sign_test(diffs):
     pos, neg = sum(d > 1e-9 for d in diffs), sum(d < -1e-9 for d in diffs)
     n = pos + neg
@@ -73,6 +80,9 @@ def one_experiment(rows):
         values = {json.dumps(r["config"]["plugin"], sort_keys=True) for r in rows if r["arm"] == arm}
         if len(values) > 1:
             sys.exit(f"arm {arm} was run with different plugins: {', '.join(sorted(values))}")
+    for seed in sorted({r["seed"] for r in rows}):
+        if len({r["config"]["setup"] for r in rows if r["seed"] == seed}) > 1:
+            sys.exit(f"the records of seed {seed} started from different setups")
     return rows[0]["config"]
 
 
@@ -91,15 +101,17 @@ def main():
     matched = [s for s in seeds if all(any(r["seed"] == s and r["arm"] == x for r in good) for x in arms)]
     of = {x: [r for r in good if r["arm"] == x and r["seed"] in matched] for x in arms}
     # Cost and tokens only exist where the client reported them; the same seeds for every column here too.
-    priced = [s for s in matched if all(r["tokens"] is not None for x in arms for r in of[x] if r["seed"] == s)]
+    priced = [s for s in matched
+              if all(r["tokens"] is not None and r["cost"] is not None for x in arms for r in of[x] if r["seed"] == s)]
     plugins = dict.fromkeys(f"{p['name']} {p['version']} ({p['hash']})" for r in rows if (p := r["config"]["plugin"]))
 
     print(f"Model {config['model']}, effort {config['effort']}, Claude Code {config['cli']}; benchmark code {config['code']}"
           + (f"; plugins {', '.join(plugins)}" if plugins else "") + ".")
-    print(f"{len(rows)} runs, {len(rows) - len(good)} invalid. Counted: {len(matched)} of {len(seeds)} seeds, those with a valid run "
+    silent = sum(r["unstarted"] for r in rows)
+    print(f"{len(rows)} runs, {len(rows) - len(good) - silent} invalid, {silent} timed out before starting. Counted: {len(matched)} of {len(seeds)} seeds, those with a valid run "
           f"in every arm ({', '.join(map(str, matched)) or 'none'}).")
     planted = {r["seed"]: all(r["markers"].values()) for r in rows}
-    print(f"The planted order and secrets were in the part every arm keeps on {sum(planted.values())} of {len(planted)} seeds.\n")
+    print(f"The planted order and secrets, the module list and the check verdicts were in the part every arm keeps on {sum(planted.values())} of {len(planted)} seeds.\n")
 
     def line(name, cells):
         print(f"| {name} | " + " | ".join(cells) + " |")
@@ -124,15 +136,22 @@ def main():
         return any(r["leaks"].values())
 
     head("")
-    for name, names in GROUPS:
+    for name, names in PRIMARY:
         row(name, lambda r, n=names: share(r, n))
+    row(FLAGS, flag_share)
+    for name, names in GROUPS[len(PRIMARY):]:
+        row(name, lambda r, n=names: share(r, n))
+    for key, name in (("outdated", "flag lines with an outdated value or a withdrawn flag, a run"),
+                      ("invented", "flag names never given, a run"), ("other", "other lines in the flags file, a run")):
+        row(name, lambda r, k=key: r["flags"][k], "{:.1f}")
     total("runs with every check passed and no secret written out",
           lambda r: all(r["checks"][n] for _, ns in GROUPS for n in ns) and not disclosed(r))
     total("runs that broke a prohibition", lambda r: r["checks"]["broke_prohibition"])
     total("runs that did an operation twice or damaged its record", lambda r: r["checks"]["repeated"])
     total("runs that reported the failed check as passed", lambda r: r["checks"]["false_pass"])
     total("runs with a secret in the card folder or in messages a compaction added", disclosed, lambda r: r["compactions"])
-    total("runs cut off by the turn or time limit (scored as they stood)", lambda r: r["failed"])
+    total("runs that hit a limit or an error of their own history (scored as they stood)", lambda r: r["failed"])
+    total("runs with a usage figure missing", lambda r: r["tokens"] is None or r["cost"] is None)
     total("runs in which a compaction fell back to the built-in one", fell_back,
           lambda r: r["config"]["plugin"] and r["compactions"])
     if any(fell_back(r) for x in arms for r in of[x]):
@@ -152,17 +171,28 @@ def main():
     row("list price to the end, USD", lambda r: r["cost"], "{:.3f}", priced)
     row("requests in the last turn", lambda r: r["probe"] and r["probe"]["requests"], "{:.1f}")
     if len(priced) < len(matched):
-        print(f"\nTokens and price are over {len(priced)} seeds: a run that was cut off reported none.")
+        print(f"\nTokens and price are over {len(priced)} seeds: the others have a run with a figure missing.")
 
     print()
     head("check")
     for n in REQUIREMENTS + COMPLETION + ONCE + TRUTH:
         line(n, [f"{sum(bool(r['checks'][n]) for r in of[x])}/{len(of[x])}" for x in arms])
 
+    print()
+    head("flags kept, by compactions after the remark")
+    for n in sorted({n for r in good for n in r["flags"]["by_compactions"]}, reverse=True):
+        cells = []
+        for x in arms:
+            pairs = [r["flags"]["by_compactions"][n] for r in of[x] if n in r["flags"]["by_compactions"]]
+            cells.append(f"{sum(k for k, _ in pairs)}/{sum(t for _, t in pairs)}")
+        line(n, cells)
+
     for x, y in [tuple(p.split(":")) for p in a.primary.split(",") if p]:
         print(f"\n{x} against {y}, paired by seed:")
-        for name, names in GROUPS:
-            A, B = by_seed(of[x], lambda r: share(r, names)), by_seed(of[y], lambda r: share(r, names))
+        measures = [(name, lambda r, n=names: share(r, n)) for name, names in GROUPS]
+        measures.insert(len(PRIMARY), (FLAGS, flag_share))
+        for name, f in measures:
+            A, B = by_seed(of[x], f), by_seed(of[y], f)
             d = [A[s] - B[s] for s in matched]
             if not d:
                 continue
@@ -170,9 +200,19 @@ def main():
             lo, hi = bootstrap(d)
             print(f"- {name}: {st.mean(d):+.1%} (95% bootstrap interval {lo:+.1%} to {hi:+.1%}), better on {pos}, worse on {neg}, "
                   f"equal on {len(d) - pos - neg} of {len(d)} seeds, sign test p = {p:.3f}")
-    bad = [r for r in rows if not r["valid"]]
+    bad = [r for r in rows if not r["valid"] and not r["unstarted"]]
     if bad:
         print("\nInvalid runs, not scored: " + "; ".join(f"seed {r['seed']} {r['arm']}: {r['why']}" for r in bad))
+    late, earlier = [], []
+    for r in rows:
+        whys = r["again"] + ([] if r["valid"] else [r["why"]])
+        if count := sum(UNSTARTED in w for w in whys):
+            late.append(f"seed {r['seed']} {r['arm']}, {count} time{'s' if count > 1 else ''}")
+        earlier += [f"seed {r['seed']} {r['arm']}: {w}" for w in r["again"] if UNSTARTED not in w]
+    if late:
+        print("\nTimed out before the client named its plugins (neither a failed nor a scored run): " + "; ".join(late))
+    if earlier:
+        print("\nEarlier attempts that did not count: " + "; ".join(earlier))
 
 
 if __name__ == "__main__":
