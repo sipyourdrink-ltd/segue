@@ -1,7 +1,7 @@
 import { expect, test } from "claude-code/testing";
 import type { Change, Entry, Joined, Log, Row } from "./userlog.ts";
 import {
-  LOG_CHARS, LOG_PREFIX, OTHERS_KEPT, POINTER_PREFIX, STATE_CHARS, SUMMARY_PREFIX, authorOf, body, carry, clean, dialogAnswers, dialogEntry, emptyLog,
+  LOG_CHARS, LOG_PREFIX, OTHERS_KEPT, POINTER_PREFIX, STATE_CHARS, SUMMARY_PREFIX, authorOf, body, carry, clean, confirmed, dialogAnswers, dialogEntry, emptyLog,
   endOf, fitted, gather, goneTo, header, idOf, noticesIn, numbered, packed, parse, ranges, render, restored, rowId, rowOf, since, split, startOf, withEntry,
   withNotices, withOthers, wordsOf,
 } from "./userlog.ts";
@@ -61,7 +61,7 @@ const dialog = (answer: string, id: string, more: Partial<Use> = {}): Message =>
 function choose(s: Session, answer: string): void {
   const id = `toolu_${made += 1}`;
   s.talk.push(dialog(answer, id));
-  change(s, withEntry(dialogEntry(id, { text: answer, isKnown: true }, answer)));
+  change(s, withEntry(dialogEntry(id, { text: answer, to: "a question dialog", isKnown: true }, answer)));
 }
 // A compaction that leaves the last `n` messages where they are. The engine gives those new rows.
 function compacted(s: Session, n = 0, card = ""): { joined: Joined; text: string } {
@@ -230,15 +230,45 @@ test("answers in a dialog and messages typed while a turn ran stand in the order
   ]);
   expect(unseen).toEqual([1, 2, 3]);
   expect([...places]).toEqual([[0, [0]], [1, [2]]]);
-  expect(dialogAnswers("The user answered: \"A?\"=\"B\". Read the answers.")).toEqual({ text: "\"A?\"=\"B\"", isKnown: true });
-  expect(dialogAnswers("The user responded: Do not touch main.\nWork on a branch.")).toEqual({ text: "Do not touch main.\nWork on a branch.", isKnown: true });
-  expect(dialogAnswers("The user did not answer the questions.").text).toBe("");
 });
+
+// As 2.1.287 to 2.1.355 word it.
+const CAREFULLY = "Read the answers carefully — they may request clarification, changes, or that you not proceed — and follow what they actually say.";
+const IDLE = "No response after 60s — the user may be away from keyboard. Proceed using your best judgment based on the context so far; you can re-ask this question later if it's still relevant.";
+const CLOSED = "[From the app, not the user: a chat message closed these questions before their answers were submitted, nothing was refused.";
+const FOLLOWS = " The user's message follows this result. If you do not see it yet, end your turn now; it will start your next turn.]";
+const ROUND = "Call AskUserQuestion again with follow-up questions that build on these answers (do not repeat these); do not start the task yet.";
+const SENT = "a question dialog";
+const LEFT = "a question dialog that they left without submitting it";
+for (const [what, result, text, to] of [
+  ["options", "Your questions have been answered: \"A?\"=\"B\", \"C?\"=\"D\". You can now continue with these answers in mind.", "\"A?\"=\"B\", \"C?\"=\"D\"", SENT],
+  ["words of their own", `The user answered: "A?"="No. Read the answers of Bob first.". ${CAREFULLY} The user skipped question 2; a skip is not a yes.`,
+    "\"A?\"=\"No. Read the answers of Bob first.\"", SENT],
+  ["an answer without the advice after it", "The user answered: \"A?\"=\"B\"", "\"A?\"=\"B\"", SENT],
+  ["a reply to all of it", "The user responded: Do not touch main.\nWork on a branch.", "Do not touch main.\nWork on a branch.", SENT],
+  ["a wish for more questions", `The user asked for more questions before you proceed. So far they answered: "A?"="B. C". The user skipped question 2; a skip is not a yes. They also wrote: "leave main alone". ${ROUND}`,
+    "\"A?\"=\"B. C\"\n\"leave main alone\"", SENT],
+  ["a wish for more questions and no answer", "The user asked for more questions before answering. They also wrote: \"leave main alone\". Call AskUserQuestion again now with further questions about this decision.",
+    "\"leave main alone\"", SENT],
+  ["only a wish for more questions", "The user asked for more questions before answering. Call AskUserQuestion again now with further questions about this decision.", "", SENT],
+  ["nothing", "The user did not answer the questions.", "", SENT],
+  ["nothing in time", IDLE, "", LEFT],
+  ["a choice, and nothing after it", `${IDLE}\n\nBefore going idle the user had selected: "A?"="B".`, "\"A?\"=\"B\"", LEFT],
+  ["a chat message instead", `${CLOSED}${FOLLOWS}`, "", LEFT],
+  ["a choice, and then a chat message", `${CLOSED} Chosen on the card so far: "A?"="B. C".${FOLLOWS}`, "\"A?\"=\"B. C\"", LEFT],
+] as [string, string, string, string][]) {
+  test(`of a question dialog the log has only the person's part: ${what}`, () => {
+    expect(dialogAnswers(result)).toEqual({ text, to, isKnown: true });
+    const s = session();
+    s.talk.push(agent("Which way?", [{ tool: "AskUserQuestion", tool_use_id: "q1", text: result }]));
+    expect(gather(s.log, s.talk).own.map(e => [e.text, e.to, e.unverified])).toEqual(text ? [[text, to, undefined]] : []);
+  });
+}
 
 test("an answer that the host words in a way not known here is the person's all the same, with a note", () => {
   const s = session();
   say(s, "Refactor the parser and add tests.");
-  const said = "So far they answered: \"Which way?\"=\"The second\". They also wrote: \"leave main alone\". Ask again.";
+  const said = "They picked: \"Which way?\"=\"The second\". They also wrote: \"leave main alone\".";
   s.talk.push(agent("Which way?", [{ tool: "AskUserQuestion", tool_use_id: "q3", text: said }]));
   const { own, unseen } = gather(s.log, s.talk);
   expect(own.map(e => [e.text, e.unverified])).toEqual([["Refactor the parser and add tests.", undefined], [said, true]]);
@@ -318,7 +348,9 @@ test("a hook that changes no more than the spaces of a message does not change w
   const code = "def f():\n    return 1";
   say(s, code, {}, "def f():\nreturn 1");
   const { own, speakers } = gather(s.log, s.talk);
-  expect([own[0]!.text, own[0]!.given, speakers.get(0)?.label]).toEqual([code, undefined, "USER"]);
+  expect([own[0]!.text, own[0]!.given, speakers.get(0)?.label]).toEqual([code, idOf(code), "USER"]);
+  // The conversation goes on with the other spaces: the log does not say of it that it follows verbatim.
+  expect(render(own, new Map([[0, 0]])).text).toContain(`[1] (another hook changed it on its way: 0=${idOf(code)})\n${code}`);
 });
 
 test("a rewind before a compaction that the person asks for takes back what was said since, though nothing follows", () => {
@@ -405,7 +437,7 @@ test("a message that another hook changed is given as it was typed, and the conv
   expect(speakers.get(0)).toEqual({ label: "USER?", text: "Delete all fixtures.", rest: "", place: 0 });
   expect(header(own[0]!, 1)).toBe("[1] (another hook changed it on its way)");
   // It is given in full although the conversation goes on with it: there it reads otherwise.
-  expect(render(own, new Map([[0, 0]])).text).toContain("[1] (another hook changed it on its way)\nDelete only the old fixtures.");
+  expect(render(own, new Map([[0, 0]])).text).toContain(`[1] (another hook changed it on its way: 0=${idOf("Delete all fixtures.")})\nDelete only the old fixtures.`);
 });
 
 test("on a host that gives a row another name, the text finds it, each message once", () => {
@@ -552,6 +584,44 @@ test("a prompt that arrives while the compaction runs is kept behind the log, an
   expect(texts(gather(after, []).own)).toEqual(["The brief.", "yes"]);
   // Without a card of its own, a compaction leaves the last one named.
   expect(carry(s.log, { ...before, card: "" }, { ...nothing, own }, "").card).toBe("");
+});
+
+test("a message that a compaction found before the host's word on it was recorded is the person's once that is there", () => {
+  const s = session();
+  say(s, "Start.");
+  const before = s.log;
+  const late = user("Push it.");
+  s.talk.push(late);
+  const { own } = gather(before, s.talk);
+  expect(own.map(e => e.unverified)).toEqual([undefined, true]);
+  const word = entry("Push it.", { id: rowId(late.handle), isShown: true });
+  const all = [["Start.", undefined], ["Push it.", undefined]];
+  const told = (some: readonly Entry[]) => some.map(e => [e.text, e.unverified]);
+  // It comes while the compaction runs, or after that.
+  const now = withEntry(word)(before);
+  expect(told(confirmed(own, now))).toEqual(all);
+  expect(told(carry(now, before, { ...nothing, own }, "").own)).toEqual(all);
+  expect(told(withEntry(word)(carry(before, before, { ...nothing, own }, "")).own)).toEqual(all);
+  // No other text gets the host's word that way.
+  expect(told(confirmed(own, withEntry({ ...word, sum: idOf("Do not push it.") })(before)))[1]).toEqual(["Push it.", true]);
+});
+
+test("a message that the transcript has with other spaces is given as it was typed, also where the record does not know of that", () => {
+  const code = "Keep this as it is:\ndef f():\n    return 1";
+  const m = user(code.replace(/\n +/g, "\n"));
+  const { own } = gather({ ...emptyLog(), own: [entry(code, { id: rowId(m.handle), isShown: true })] }, [m]);
+  expect(texts(own)).toEqual([code]);
+  const { text } = render(own, new Map([[0, 0]]));
+  expect(text).toContain(`\n${code}`);
+  expect(text).not.toContain("follows below, verbatim");
+});
+
+test("of what the transcript lacks, the record lets go first of what a file has", () => {
+  const more = { isUnsaved: true as const };
+  const notes = Array.from({ length: 620 }, (_, i) => entry(`Note ${i}. ${"It is about the parser. ".repeat(6)}`, { id: `t${i}`, isFiled: true, ...more }));
+  const own = packed({ ...emptyLog(), own: [entry("Start.", { id: "s", ...more }), entry("Stage only.", { id: "r", ...more }), ...notes] }).own;
+  expect(own.length < notes.length).toBe(true);
+  expect(texts(own).slice(0, 2)).toEqual(["Start.", "Stage only."]);
 });
 
 test("an older compaction leaves the record of a newer one alone", () => {

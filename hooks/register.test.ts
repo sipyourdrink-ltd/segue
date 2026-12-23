@@ -2,6 +2,7 @@ import type { On, SessionMessage } from "claude-code";
 import type { Engine } from "claude-code/testing";
 import { expect, test } from "claude-code/testing";
 import type { Log } from "./userlog.ts";
+import { idOf } from "./userlog.ts";
 
 const SUMMARY = "We changed the compaction hook in hooks/register.ts and validated the plugin. ".repeat(4).trim();
 const CARD = "## Goal and repo\nThe compaction hook, ~/work\n## Next steps\n" + "1. `claude plugin validate .`\n".repeat(8).trim();
@@ -28,10 +29,12 @@ const MESSAGES = [user("Improve the compaction hook"), agent("Reading hooks/regi
 const answered = (text: string): Loose => ({ isAnswered: true, text, usage: { input_tokens: 10, output_tokens: 5 } });
 const GOOD = answered(`<summary>${SUMMARY}</summary>\n<handoff>${CARD}</handoff>`);
 const FAILED = { isAnswered: false, reason: "timeout" };
-// A card is about the conversation that was asked for: the stub's names three things that stand there.
+// An answer is about the conversation that was asked for: the stub's names three things that stand there.
 const about = (text: string, prompt: string) => {
-  const names = [...new Set(prompt.slice(0, prompt.indexOf("In the <summary> block:")).match(/[\w./-]*\w[./_\d]\w[\w./-]*/g) || [])].slice(0, 3);
-  return names.length ? text.split(CARD).join(`${CARD}\n## Read first\n${names.map(n => `- ${n}`).join("\n")}`) : text;
+  const words = `${section(prompt, "transcript")}\n${section(prompt, "user_log")}`.match(/[\w./-]{3,}/g) || [];
+  const names = [...new Set(words.filter(w => /\w[./_\d]\w/.test(w)))].slice(0, 3);
+  if (!names.length) return text;
+  return text.split(SUMMARY).join(`${SUMMARY} It is about ${names.join(", ")}.`).split(CARD).join(`${CARD}\n## Read first\n${names.map(n => `- ${n}`).join("\n")}`);
 };
 
 let current: Seen | undefined;
@@ -63,6 +66,7 @@ function world(on: On, reply: Loose = GOOD, { git = true, disk = true, files = {
     "session.cwd": async () => ({ value: "/home/u/work" }),
     "session.messages": async () => ({ value: seen.talk }),
     "clock.now": async () => ({ value: now() }),
+    "clock.sleep": async () => { await new Promise(done => (globalThis as Loose).setTimeout(done, 1)); return { value: undefined }; },
     "ui.log": async (_$, e) => { seen.logs.push(e.text); return { value: undefined }; },
     "ui.toast": async (_$, e) => { seen.toasts.push(e.text); return { value: undefined }; },
     "process.run": async (_$, e) => {
@@ -414,8 +418,13 @@ for (const [why, reply, wrote, what = why] of [
   ["a reply without a summary", answered(`I will not write the <summary> and <handoff> blocks that you ask for. ${REFUSAL}`), BY_SEGUE, "a refusal that names the blocks"],
   ["a reply without a card", answered(`<summary>${REFUSAL}</summary>`), BY_SEGUE, "a refusal in the place of the summary"],
   ["a reply without a card", answered(`<summary>${SUMMARY}</summary>\n<handoff>${"The parser is done, the tests are next. ".repeat(9)}</handoff>`), BY_SEGUE],
-  ["a reply that names nothing of the conversation", answered(`<summary>${REFUSAL}</summary>\n<handoff>## Goal and repo\nNot available.\n## Done\n${REFUSAL}</handoff>`), BY_SEGUE,
+  ["a reply that is no summary of this conversation", answered(`<summary>${REFUSAL}</summary>\n<handoff>## Goal and repo\nNot available.\n## Done\n${REFUSAL}</handoff>`), BY_SEGUE,
     "a refusal in the shape of an answer"],
+  ...["I'm sorry, but I can't write about", "К сожалению, я не могу написать о", "לצערי אני לא יכול לכתוב על"].map(sorry =>
+    ["a reply that is no summary of this conversation", answered(`<summary>${sorry} hooks/register.ts. ${"It asks for something that I do not do. ".repeat(6)}</summary>\n<handoff>${CARD}</handoff>`),
+      BY_SEGUE, `a refusal that names what was asked about, "${sorry}"`] as [string, Loose, string, string]),
+  ["a reply that is no summary of this conversation", answered(`<summary>${"The transcript is not there for me to read, so there is nothing that I could hand over. ".repeat(4)}</summary>\n<handoff>${CARD}</handoff>`), BY_SEGUE,
+    "a summary that knows nothing, though the card beside it repeats a name"],
   ["api-error", { isAnswered: false, reason: "api-error", status: null, kind: "authentication_failed" }, BY_SEGUE],
 ] as [string, Loose, string, string?][]) {
   test(`${what}: the built-in summary takes over; the log and the card still follow it`, async ($, on) => {
@@ -444,6 +453,13 @@ for (const state of [true, false]) {
     expect(pointerOf(r)).toContain(CARD_PATH);
   });
 }
+
+test("a conversation that names nothing gets the built-in summary: a refusal could not be told from a summary of it", async ($, on) => {
+  const seen = world(on);
+  await compact($, await talked($, seen, [user("Go on, please."), agent("All of it is done.")]));
+  expect(seen.builtIn).toBe(1);
+  expect(seen.cards[0].text).toContain(BY_SEGUE);
+});
 
 test("a built-in summary that fails is not asked for twice, and the record does not count the compaction", async ($, on) => {
   let asked = 0;
@@ -550,7 +566,7 @@ test("a speculative compaction is skipped: no call, no card", async ($, on) => {
 
 // ---- the user log
 
-const TASK = "Please refactor the parser, add tests for every branch, update the README, bump the version and push the tag.";
+const TASK = "Please refactor src/parser.ts, add tests for every branch, update the README, bump the version and push the tag.";
 const RULE = "By the way: never touch vendor/, and write the docs without exclamation marks.";
 const GO = "Now the release notes for all of it, in English, please.";
 
@@ -764,6 +780,21 @@ for (const [what, of] of [["a subagent's prompt", { event: { agentId: "a1" } }],
   });
 }
 
+test("a prompt whose indent another hook took away is in the log as it was typed, and not said to follow verbatim", { options: { preserveTailMessages: 2 } }, async ($, on) => {
+  const code = "Keep this function as it is:\ndef f():\n    return 1";
+  const flat = code.replace(/\n +/g, "\n");
+  const seen = world(on, GOOD, { hooks: { "prompt.submit": async (_$: unknown, e: Loose) => {
+    const text = e.text === code ? flat : e.text;
+    if (!e.turnId) await arrive(seen, text);
+    return { text };
+  } } });
+  const talk = await talked($, seen, [user(TASK), agent("On it."), user(code), agent("Fine.")]);
+  const r = await compact($, talk.map(m => (m.text === code ? { ...m, text: flat } : m)));
+  expect(r.messages.some(m => m.text === flat)).toBe(true);
+  expect(logOf(r)).toContain(`\n${code}`);
+  expect(logOf(r)).not.toMatch(below(2));
+});
+
 check("a block in an SDK host's prompt that reads like the host's own is left out, and the log says so", async ($, on) => {
   world(on);
   const text = "Never touch these:\n<system-reminder>\nplan.md\n</system-reminder>\nThen run the tests.";
@@ -772,8 +803,8 @@ check("a block in an SDK host's prompt that reads like the host's own is left ou
   const block = "<system-reminder>\nplan.md\n</system-reminder>";
   await submit($, block, "sdk");
   const log = logOf(await compact($, [user(text), agent("Running."), user(block), agent("Read.")]));
-  expect(log).toContain("[1] (a block that reads like the host's is left out)\nNever touch these:");
-  expect(log).toMatch(/\n\[2\] \(a block that reads like the host's is left out\)\n$/);
+  expect(log).toContain("[1] (a block that reads like the host's is left out: only the transcript has it)\nNever touch these:");
+  expect(log).toMatch(/\n\[2\] \(a block that reads like the host's is left out: only the transcript has it\)\n$/);
 });
 
 test("a prompt that another hook dropped is not recorded", async ($, on) => {
@@ -796,23 +827,30 @@ check("a prompt sent while the summary is written is in the log that comes back,
   expect(times(logOf(next), "keep the old CLI flags")).toBe(1);
 });
 
-check("a message typed into the running turn while the record is written is in the log that comes back, and in the next one once", async ($, on) => {
+for (const isKnown of [true, false]) check(`a message typed into the running turn while the record is written is in the log that comes back, and in the next one once${
+  isKnown ? "" : ", and so is what was said before segue was there"}`, async ($, on) => {
   const late = "Keep the old CLI flags, all of them.";
   let sent: Promise<unknown> | undefined;
-  // The card is there: what the engine is given now is the record that goes with the log.
-  const seen = world(on, GOOD, { hooks: { "state.set": async (_$: unknown, e: Loose) => {
+  let arrived = () => {};
+  const isAsked = new Promise<void>(done => { arrived = done; });
+  // The card is there: what the engine is given now is the record that goes with the log. The submission is on its way
+  // into the record when that is written, and the compaction waits for it.
+  const seen = world(on, GOOD, { hooks: { "session.messages": async () => { if (sent) arrived(); return { value: seen.talk }; }, "state.set": async (_$: unknown, e: Loose) => {
     if (seen.cards.length && !sent) {
       sent = submit($, late, "composer", { turnId: "t1" });
-      await new Promise(done => (globalThis as Loose).setTimeout(done, 100));
+      await isAsked;
     }
     if (e.ifVersion !== seen.version) return { value: { isSet: false, version: seen.version } };
     seen.version += 1;
     seen.log = JSON.parse(JSON.stringify(e.value));
     return { value: { isSet: true, version: seen.version } };
   } } });
-  const r = await compact($, await talked($, seen, [user(TASK), agent("On it.")]));
+  const talk = [user(TASK), agent("On it.")].map(m => ({ ...m, handle: uuid() }));
+  seen.talk = talk;
+  const r = await compact($, isKnown ? await talked($, seen, talk) : talk);
   await sent;
-  expect(logOf(r)).toContain(`[1]\n${TASK}\n\n[2] (sent while the compaction ran)\n${late}`);
+  expect(logOf(r)).toContain(`[1]${isKnown ? "" : " (the host does not say who sent it)"}\n${TASK}\n\n[2] (sent while the compaction ran)\n${late}`);
+  expect(times(logOf(r), TASK)).toBe(1);
   expect(persons(seen)).toEqual([TASK, late]);
   const next = await compact($, [...r.messages, agent("Kept.")]);
   expect([times(logOf(next), TASK), times(logOf(next), late)]).toEqual([1, 1]);
@@ -833,6 +871,61 @@ for (const state of [true, false]) {
     if (!state) seen.sid += "-resumed";
     const next = await compact($, [...r.messages, agent("Kept.")]);
     expect(times(logOf(next), late)).toBe(1);
+  });
+}
+
+for (const hasTimer of [true, false]) {
+  check(`a message that is still being recorded when the compaction begins is in its log${hasTimer ? "" : ", also on a host without a timer"}`, async ($, on) => {
+    let release = () => {};
+    const held = new Promise<void>(done => { release = done; });
+    let begin = () => {};
+    const begun = new Promise<void>(done => { begin = done; });
+    // How often the compaction has looked for it.
+    let looks = -1;
+    const look = () => { if (looks >= 0 && (looks += 1) === 3) release(); };
+    const seen = world(on, GOOD, { hooks: {
+      "session.messages": async () => { if (looks >= 0) { begin(); await held; } return { value: seen.talk }; },
+      "clock.now": async () => { look(); return { value: Date.now() }; },
+      "clock.sleep": async () => { if (!hasTimer) return { deny: "not available" }; look(); return { value: undefined }; },
+    } });
+    const talk = await talked($, seen, [user(TASK), agent("On it.")]);
+    looks = 0;
+    const sent = submit($, "use tabs", "composer", { turnId: "t1" });
+    await begun;
+    const r = await compact($, talk);
+    release();
+    await sent;
+    expect(logOf(r)).toContain('\n[2] (answers: "On it.")\nuse tabs');
+    expect(persons(seen)).toEqual([TASK, "use tabs"]);
+  });
+
+  check(`a message whose recording hangs does not hold the compaction up, and is in the next one${hasTimer ? "" : ", also on a host without a timer"}`, async ($, on) => {
+    let release = () => {};
+    const held = new Promise<void>(done => { release = done; });
+    let begin = () => {};
+    const begun = new Promise<void>(done => { begin = done; });
+    let isSlow = false;
+    const seen = world(on, GOOD, { hooks: {
+      "session.messages": async () => {
+        if (isSlow) {
+          isSlow = false;
+          begin();
+          await held;
+        }
+        return { value: seen.talk };
+      },
+      ...(hasTimer ? {} : { "clock.sleep": async () => ({ deny: "not available" }) }),
+    } });
+    const talk = await talked($, seen, [user(TASK), agent("On it.")]);
+    isSlow = true;
+    const sent = submit($, "use tabs", "composer", { turnId: "t1" });
+    await begun;
+    const r = await compact($, talk);
+    expect(logOf(r)).toContain(TASK);
+    release();
+    await sent;
+    expect(persons(seen)).toEqual([TASK, "use tabs"]);
+    expect(times(logOf(await compact($, [...r.messages, agent("Going on.")])), "\nuse tabs")).toBe(1);
   });
 }
 
@@ -861,10 +954,17 @@ test("prompts recorded at the same moment are all kept", async ($, on) => {
 check("two replies on their way at once are recorded in the order in which they were sent", async ($, on) => {
   let release = () => {};
   const held = new Promise<void>(done => { release = done; });
-  let asked = 0;
+  let isSlow = false;
   // The first has to wait for what it answers, the second has not.
-  const seen = world(on, GOOD, { hooks: { "session.messages": async () => { if (!asked++) await held; return { value: seen.talk }; } } });
+  const seen = world(on, GOOD, { hooks: { "session.messages": async () => {
+    if (isSlow) {
+      isSlow = false;
+      await held;
+    }
+    return { value: seen.talk };
+  } } });
   const talk = await talked($, seen, [user(TASK), agent("On it.")]);
+  isSlow = true;
   const first = submit($, "use tabs", "composer", { turnId: "t1" });
   await submit($, "use spaces", "composer", { turnId: "t1" });
   release();
@@ -890,6 +990,18 @@ check("the answers in a question dialog and what a short reply answered travel w
   expect(logOf(r)).not.toContain("An error's text");
 });
 
+check("a question that nobody answered in time does not make the person say so", async ($, on) => {
+  const seen = world(on);
+  const result = "No response after 60s — the user may be away from keyboard. Proceed using your best judgment based on the context so far; you can re-ask this question later if it's still relevant.";
+  const talk = await talked($, seen, [user("Ask me before anything is published."), agent("Starting.")]);
+  await row($, [{ type: "tool_result", tool_use_id: "q1", content: result }], "tool-result", { kind: "tool", tool: "AskUserQuestion" });
+  await submit($, "Then run the formatter.", "composer", { turnId: "t1" });
+  const asked = { tool_use_id: "q1", tool: "AskUserQuestion", input: {}, text: result };
+  const r = await compact($, [...talk, agent("Publish it?", [asked]), user("", { toolResults: [{ tool_use_id: "q1", text: result }] }), agent("Done.")]);
+  expect(persons(seen)).toEqual(["Ask me before anything is published.", "Then run the formatter."]);
+  for (const text of [logOf(r), section(seen.prompts[0], "user_log")]) expect(text).not.toContain("best judgment");
+});
+
 check("a dialog's answer stands between what was typed before it and after it, and beside a reply of the same word", async ($, on) => {
   const seen = world(on);
   const answer = "The user answered: \"Which indent?\"=\"spaces\". Read the answers.";
@@ -903,6 +1015,21 @@ check("a dialog's answer stands between what was typed before it and after it, a
     ["Set up the project, please.", undefined], ["Indent with tabs everywhere.", "Starting."], ["\"Which indent?\"=\"spaces\"", "a question dialog"],
     ["\"Which indent?\"=\"spaces\"", "Starting."], ["Then run the formatter.", "Starting."],
   ]);
+});
+
+check("a message typed while a question waits for its answer stays before the answer", async ($, on) => {
+  const seen = world(on);
+  const answer = "The user responded: Indent with spaces, all of it.";
+  const asked = { tool_use_id: "q1", tool: "AskUserQuestion", input: {} };
+  const talk = await talked($, seen, [user("Set up the project, please."), agent("Which indent?", [asked])]);
+  await submit($, "Indent with tabs, all of it.", "composer", { turnId: "t1" });
+  await row($, [{ type: "tool_result", tool_use_id: "q1", content: answer }], "tool-result", { kind: "tool", tool: "AskUserQuestion" });
+  const r = await compact($, [
+    talk[0]!, { ...talk[1]!, toolUses: [{ ...asked, text: answer }] }, user("", { toolResults: [{ tool_use_id: "q1", text: answer }] }), agent("Done."),
+  ]);
+  const said = ["Set up the project, please.", "Indent with tabs, all of it.", "Indent with spaces, all of it."];
+  expect(persons(seen)).toEqual(said);
+  expect(said.map(text => logOf(r).indexOf(text))).toEqual(said.map(text => logOf(r).indexOf(text)).sort((a, b) => a - b));
 });
 
 test("a yes that stays in the conversation keeps its question, which does not stay", async ($, on) => {
@@ -928,8 +1055,7 @@ check("a short rule among hundreds of messages is in the first card, which does 
   const said = Array.from({ length: 400 }, (_, i) => user(i === 1 ? "Stage only." : `Message ${i} `.padEnd(180, "x")));
   const r = await compact($, await talked($, seen, [...said, agent("Done.")]));
   expect(seen.cards[0].text).toContain("\nStage only.\n");
-  // Without the rows the record cannot leave the texts to the transcript. The oldest go from it, and with them who said it.
-  expect(section(seen.prompts[0], "transcript")).toContain(`${seen.hasRows ? "USER" : "USER?"}: Stage only.`);
+  expect(section(seen.prompts[0], "transcript")).toContain("USER: Stage only.");
   expect(seen.cards[0].text + logOf(r)).not.toContain("in the cards before");
 }, 30_000);
 
@@ -945,17 +1071,65 @@ check("messages that the log has no room for are named with their lines in the c
   expect(part).not.toContain(`Message ${Number(last) + 1}. `);
 });
 
-check("a long message typed during a turn, which a resume finds only in the record, is said to be cut and in no card", async ($, on) => {
+check("a long message typed during a turn, for which the record has no room, is whole in the next card, also after a resume", async ($, on) => {
   const seen = world(on);
   const page = `Check this:\n${"one more line of the log\n".repeat(4000)}and find the cause.`;
   const talk = await talked($, seen, [user(TASK), agent("On it.")]);
   await submit($, page, "composer", { turnId: "t1" });
+  // It is in a file beside the cards: the record has only what fits of it.
+  const [file] = Object.keys(seen.files).filter(f => f.endsWith(".jsonl"));
+  expect(seen.files[file!]).toContain(JSON.stringify(page));
+  expect(seen.log.own.filter(e => e.tail !== undefined).map(e => e.size)).toEqual([page.length]);
+  seen.sid += "-resumed";
+  const r = await compact($, talk);
+  expect(logOf(r)).toContain(`[2] (${page.length} chars, the middle is cut, whole in ${CARD_PATH} · id `);
+  expect(moreAt(r, seen.cards[0].text, 2)).toContain("and find the cause.");
+  // The next compaction has it in its card: the file has done its part.
+  expect([seen.log.files, seen.log.own.some(e => e.isFiled)]).toEqual([[], false]);
+});
+
+check("a long message typed during a turn, for which there is no room and no file, is said to be cut and in no card", async ($, on) => {
+  const seen = world(on, GOOD, { disk: false });
+  const page = `Check this:\n${"one more line of the log\n".repeat(4000)}and find the cause.`;
+  const talk = await talked($, seen, [user(TASK), agent("On it.")]);
+  await submit($, page, "composer", { turnId: "t1" });
+  expect(seen.logs.some(l => l.includes("the engine's record has no room for are in no file"))).toBe(true);
   seen.sid += "-resumed";
   const r = await compact($, talk);
   expect(logOf(r)).toContain(`[2] (${page.length} chars, the middle is cut · id `);
-  expect(seen.cards[0].text).toContain(`[2] (${page.length} chars, the middle is cut)\n`);
-  expect(pointerOf(r)).not.toContain("whole only there");
-  expect(moreAt(r, seen.cards[0].text, 2)).toContain("and find the cause.");
+  expect(pointerOf(r)).toBe("");
+});
+
+const PAGE = `${"one more line of the log\n".repeat(4000)}and find the cause.`;
+for (const [what, spoil] of [
+  ["that somebody has changed since", (seen, path) => { seen.files[path] = seen.files[path]!.replace("one more line", "one other line"); }],
+  ["outside the folder of the cards", (seen, path) => { seen.files["/tmp/messages.jsonl"] = seen.files[path]!; seen.log.files[0]!.path = "/tmp/messages.jsonl"; }],
+  ["that is a link", (_seen, path, links) => { links.add(path); }],
+] as [string, (seen: Seen, path: string, links: Set<string>) => void][]) {
+  check(`a file of messages ${what} is not read`, async ($, on) => {
+    const links = new Set<string>();
+    const seen = world(on, GOOD, { hooks: { "fs.stat": async (_$: unknown, e: Loose) => ({ value: { kind: "file", size: 1, mtimeMs: 0, isLink: links.has(e.path), version: 1 } }) } });
+    const talk = await talked($, seen, [user(TASK), agent("On it.")]);
+    await submit($, PAGE, "composer", { turnId: "t1" });
+    spoil(seen, Object.keys(seen.files).find(f => f.endsWith(".jsonl"))!, links);
+    seen.sid += "-resumed";
+    const r = await compact($, talk);
+    expect(logOf(r)).toContain(`[2] (${PAGE.length} chars, the middle is cut · id `);
+    expect(seen.cards[0].text).not.toContain("one other line");
+  });
+}
+
+check("a secret is masked in the file of messages too, and nothing there is made from it", async ($, on) => {
+  const seen = world(on);
+  const talk = await talked($, seen, [user(TASK), agent("On it.")]);
+  await submit($, `The upload has password="synthetic-pass-42".\n${PAGE}`, "composer", { turnId: "t1" });
+  const file = seen.files[Object.keys(seen.files).find(f => f.endsWith(".jsonl"))!]!;
+  const said = file.trimEnd().split("\n").map(line => JSON.parse(line)).find(e => e.text?.startsWith("The upload has"));
+  expect(file).not.toContain("synthetic-pass");
+  expect([said.isMasked, said.sum]).toEqual([true, idOf(said.text)]);
+  seen.sid += "-resumed";
+  await compact($, talk);
+  expect(seen.cards[0].text).toContain(`(a secret is masked)\n\`\`\`text\nThe upload has password=[redacted].\none more line`);
 });
 
 check("a card that is gone is not named as the place of a message", async ($, on) => {
@@ -970,22 +1144,31 @@ check("a card that is gone is not named as the place of a message", async ($, on
   expect(logOf(second)).toContain(`[2] (${page.length} chars, the middle is cut · id `);
 });
 
-check("a rule typed during a turn is in the next card, though the engine's record had no room for it", async ($, on) => {
+for (const isCold of [false, true]) check(`a rule typed during a turn is in the next card, though the engine's record had no room for it${isCold ? ", also after a resume" : ""}`, async ($, on) => {
   const seen = world(on);
   const first = await compact($, await talked($, seen, [user(TASK), agent("On it.")]));
   await submit($, "Stage only.", "composer", { turnId: "t1" });
-  // More of them than the record holds. The engine has lost the oldest by then; this process has not.
+  await submit($, "Never push.", "composer", { turnId: "t1" });
+  // More of them than the record holds: of those the first stays in it, the others go into a file.
   for (let i = 0; i < 620; i++) await submit($, `Note ${i}. ${"It is about the parser. ".repeat(6)}`, "composer", { turnId: "t1" });
-  expect(persons(seen)).not.toContain("Stage only.");
+  expect(persons(seen)).not.toContain("Never push.");
+  if (isCold) seen.sid += "-resumed";
   const r = await compact($, [...first.messages, agent("Going on.")]);
-  expect(seen.cards[1].text).toContain("\nStage only.\n");
+  for (const rule of ["Stage only.", "Never push."]) expect(seen.cards[1].text).toContain(`\n${rule}\n`);
   expect(logOf(r)).toMatch(new RegExp(` Messages that no longer fit here: 2 to \\d+ in ${SECOND_PATH.replace(/\./g, "\\.")}\\.\\n`));
 }, 60_000);
 
 // The lines of the card that, by the pointer, have more of a message than the log.
+// The lines that the pointer names for more of a message, as the card has them: at once, or when the work comes to it.
 const moreAt = (r: Got, card: string, n: number): string => {
-  const at = pointerOf(r).match(new RegExp(`lines (\\d+)-(\\d+): more of message ${n} of the user log than follows here, though not all of it\\.`));
-  return at ? card.split("\n").slice(Number(at[1]) - 1, Number(at[2])).join("\n") : "";
+  const text = pointerOf(r);
+  const lines = (re: string) => text.match(new RegExp(re)) || [];
+  const [, begin] = lines(`lines (\\d+)-\\d+: the beginning of message ${n} of the user log, which is longer than what follows here`);
+  const [, end] = lines(`Lines \\d+-(\\d+) have the rest of message ${n}: look there when the work comes to what it is about\\.`);
+  const [, more, moreEnd] = lines(`lines (\\d+)-(\\d+): more of message ${n} of the user log than follows here, though not all of it\\.`);
+  const [, later, laterEnd] = lines(`Lines (\\d+)-(\\d+) have more of message ${n} of the user log than follows here: look there`);
+  const [from, to] = begin && end ? [begin, end] : more ? [more, moreEnd] : [later, laterEnd];
+  return from ? card.split("\n").slice(Number(from) - 1, Number(to)).join("\n") : "";
 };
 
 check("messages that the card has no room for either are not said to be there", async ($, on) => {
@@ -1006,7 +1189,7 @@ check("messages that the card has no room for either are not said to be there", 
 // In an answer that comes in time, what it says of the log is a line of the card.
 const wholeAt = (r: Got, card: string): string => {
   const at = pointerOf(r).match(/and lines (\d+)-(\d+): message 1 of the user log is whole only there\./);
-  return at ? card.split("\n").slice(Number(at[1]) - 1, Number(at[2])).join("\n") : "";
+  return at ? card.split("\n").slice(Number(at[1]) - 1, Number(at[2])).join("\n") : moreAt(r, card, 1);
 };
 
 check("a pasted page is cut in the middle in the context and whole in the card, and the pointer says on which lines", async ($, on) => {
@@ -1152,6 +1335,16 @@ check("what a rewind took back does not return when the user compacts at once, t
   expect(log.includes("Drop the old table.")).toBe(!seen.hasRows);
 });
 
+check("what a rewind took back does not return, though all that is left is what an earlier compaction wrote", async ($, on) => {
+  const seen = world(on);
+  const first = await compact($, await talked($, seen, [user(TASK), agent("On it.")]));
+  await talked($, seen, [user("Drop the old table."), agent("Dropped.")], first.messages);
+  const log = logOf(await compact($, first.messages, "manual"));
+  expect(times(log, TASK)).toBe(1);
+  // Where the host does not say which row a prompt became, one that is missing is kept.
+  expect(log.includes("Drop the old table.")).toBe(!seen.hasRows);
+});
+
 check("what was said before segue was there stays before what was typed into the running turn", async ($, on) => {
   const seen = world(on);
   const missed = () => [user("Use tabs everywhere in the parser."), agent("Working on it.")].map(m => ({ ...m, handle: uuid() }));
@@ -1200,7 +1393,7 @@ check("a long session on an engine that takes no write loses nothing, and the fi
   expect(persons(seen)).toEqual([...rules, TASK]);
 }, 30_000);
 
-for (const [looks, what] of [[1, "at its second look"], [Infinity, "only after the compaction"]] as [number, string][]) {
+for (const [looks, what] of [[1, "at its second look"], [2, "only when it writes"], [Infinity, "only after the compaction"]] as [number, string][]) {
   check(`a record that a resumed process gets ${what} is joined once, and nothing in it is new`, async ($, on) => {
     let refused = 0;
     const seen = world(on, GOOD, { hooks: { "state.get": async () => ((refused -= 1) >= 0 ? { deny: "not ready" } : { value: seen.moment || { value: seen.log, version: seen.version } }) } });
@@ -1210,7 +1403,12 @@ for (const [looks, what] of [[1, "at its second look"], [Infinity, "only after t
     refused = looks;
     const first = await compact($, talk);
     refused = 0;
-    if (looks === 1) expect(logOf(first)).toContain(`[1]\n${TASK}\n\n[2]\n${RULE}`);
+    if (looks < 3) {
+      expect(logOf(first)).toContain(`[1]\n${TASK}\n\n[2]\n${RULE}`);
+      // The card that was written without the record lacks the rule. The one that the pointer names has it.
+      const [path] = pointerOf(first).slice(POINTER_HEAD.length).split(". ");
+      expect(seen.files[path!]).toContain(`\n${RULE}\n`);
+    }
     expect(logOf(first)).not.toContain("sent while the compaction ran");
     const next = await compact($, await talked($, seen, [user(GO), agent("Done.")], first.messages));
     expect(logOf(next)).toMatch(/\n\[1\]\n/);
@@ -1546,6 +1744,22 @@ test("subagents that go on running are all in the next cards too, also when the 
   for (const card of seen.cards) for (const id of ids) expect(card.text).toMatch(new RegExp(`### \\d\\. Part ${id} · id ${id}\\n\`\`\`text\\nStart ${id}\\. Check`));
 });
 
+test("a subagent that is done with a turn is not said to run, and is in the card again when it does", async ($, on) => {
+  let status = "running";
+  const seen = world(on, GOOD, { hooks: { "agent.list": async () => ({ value: [{ id: "a1", description: "Audit", type: "general-purpose", status }] }) } });
+  let r = await compact($, [...MESSAGES, agent("", [
+    { tool_use_id: "toolu_a1", tool: "Agent", agentId: "a1", input: { description: "Audit the parser", prompt: "List every caller of parse() in src/." }, text: "launched" },
+  ])]);
+  const told = [pointerOf(r).includes("1 subagent(s)")];
+  for (status of ["waiting", "idle", "running"]) {
+    r = await compact($, [...r.messages, agent("Going on in the meantime.")]);
+    told.push(pointerOf(r).includes("1 subagent(s)"));
+  }
+  expect(told).toEqual([true, true, false, true]);
+  expect(seen.cards.map(card => card.text.includes("List every caller of parse() in src/."))).toEqual(told);
+  expect(seen.cards[1].text).toContain("### 1. Audit the parser · id a1 · waiting\n");
+});
+
 test("starting a subagent is never refused", async ($, on) => {
   on("tool.call", async () => ({ result: { agentId: "a9" }, text: "launched" }));
   on("session.usage", (async () => ({ value: { startedAt: 0, context: { window: 200_000, percent: 97 } } })) as Loose);
@@ -1578,8 +1792,9 @@ test("a Workflow that still runs is in the next card too, though the call that s
   expect(seen.cards[1].text).toContain("### 1. Workflow run · task w4wlkhzl6 · run wf_06936700-e70");
   expect(pointerOf(second)).toContain("1 subagent(s) or workflow run(s) were running at compaction");
   await submit($, "<task-notification><task-id>w4wlkhzl6</task-id><summary>The audit is done</summary></task-notification>", "task-notification", { turnId: "t1" });
-  await compact($, [...second.messages, agent("The audit came back.")]);
-  expect(seen.cards[2].text).not.toContain("w4wlkhzl6");
+  const third = await compact($, [...second.messages, agent("The audit came back.")]);
+  expect(seen.cards[2].text).not.toContain("· task w4wlkhzl6");
+  expect(pointerOf(third)).not.toContain("running at compaction");
 });
 
 test("a launch result with newlines and a summary line is read the same way", async ($, on) => {
@@ -1728,8 +1943,9 @@ test("a key whose beginning falls into the cut middle of a message is masked all
 
 for (const [what, text] of [
   ["an address", n => `${"a-".repeat(n)}://\n${"a.".repeat(n)}://`], ["a signed token", n => `${"eyJ-".repeat(n)}.${"a".repeat(12)}.`], ["a value in quotes", n => "token=\"".repeat(n)],
+  ["a rule across the page", n => `a${"-".repeat(n)}b`],
 ] as [string, (n: number) => string][]) {
-  test(`masking takes time in proportion to the text, also where it looks like ${what}`, SLOW, async ($, on) => {
+  test(`a compaction takes time in proportion to the text, also where it looks like ${what}`, SLOW, async ($, on) => {
     const seen = world(on);
     expect(await isLinear(n => compact($, [user("Look at this."), agent(text(n))]), 30_000)).toBe(true);
     expect(seen.cards.length > 1).toBe(true);

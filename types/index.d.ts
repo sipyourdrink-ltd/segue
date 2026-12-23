@@ -31,13 +31,18 @@ export type SegueEntry = {
   isUnplaced?: true;
   /** No card has it yet. */
   isUnsaved?: true;
+  /** One of the record's files has it whole. */
+  isFiled?: true;
   /** Its text no longer fits here; the transcript has it. */
   isGone?: true;
   /** A secret in the text is masked: it is not word for word what was written. */
   isMasked?: true;
   /** A block that reads like the host's own is left out of it. */
   isPart?: true;
-  /** Another hook gave the conversation other words: a hash of those. The text is what was typed. */
+  /**
+   * The conversation has it otherwise than it was typed: a hash of the words there, the same as `sum` where only spaces
+   * differ. The text is what was typed.
+   */
   given?: string;
   /** The host does not say who sent it. */
   unverified?: true;
@@ -65,6 +70,8 @@ export type SegueLog = {
   /** How many of the person's messages no longer fit here, and how many of those are in no card either. */
   gone: number;
   lost: number;
+  /** Files with the messages since the last compaction that did not fit here whole, each with a hash of what it says. */
+  files: { path: string; sum: string }[];
   /** The last card written in this conversation. */
   card: string;
   /** A hash of the log that the last compaction put into the conversation. */
