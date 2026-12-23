@@ -8,12 +8,15 @@ sent then has its record, as it would in a session it was installed for. Every a
 
   python3 bench/run.py --out DIR --seeds 1-3 --model claude-haiku-5-5 \\
       --arms full,native,extractive,old,new --plugin old=/path/to/0.12.1 --plugin new=. --setup-plugin .
+
+While it runs, finished work is kept in --store under a random name; it is moved back into DIR at the end.
 """
 import argparse
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -25,10 +28,14 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from scenario import Scenario  # noqa: E402
-from score import leaked, score  # noqa: E402
+from score import leaked, markers_in, score  # noqa: E402
 
 TOOLS = "Bash,Read,Write,Edit"
 COMPACTIONS = 3
+ATTEMPTS = 3
+TOKEN_KINDS = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")
+# A change to any of these changes what a record means.
+CODE = ("scenario.py", "score.py", "run.py")
 stop = threading.Event()
 print_lock = threading.Lock()
 
@@ -47,9 +54,116 @@ def clean_env():
 
 def tree_hash(path):
     h = hashlib.sha256()
-    for f in sorted(p for d in (".claude-plugin", "hooks") for p in (Path(path) / d).rglob("*") if p.is_file() and "types" not in p.parts):
-        h.update(str(f.relative_to(path)).encode() + b"\0" + f.read_bytes())
+    path = Path(path)
+    for f in sorted(p for d in (".claude-plugin", "hooks") for p in (path / d).rglob("*") if p.is_file()):
+        if "types" not in f.relative_to(path).parts:
+            h.update(str(f.relative_to(path)).encode() + b"\0" + f.read_bytes())
     return h.hexdigest()[:12]
+
+
+def plugin_id(path):
+    if not path:
+        return None
+    meta = json.loads((Path(path) / ".claude-plugin/plugin.json").read_text())
+    return dict(name=meta["name"], version=meta.get("version"), hash=tree_hash(path))
+
+
+def base_model(name):
+    """`claude-x[1m]` and `claude-x` are the same model."""
+    return re.sub(r"\[.*?\]$", "", name or "")
+
+
+def move(src, dst):
+    """Moves a file or folder into place; a folder that is there already takes the contents."""
+    if src.is_dir() and dst.is_dir():
+        for p in list(src.iterdir()):
+            move(p, dst / p.name)
+        src.rmdir()
+    elif src.exists():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(src, dst)
+
+
+def kept_folder(args):
+    """Where finished work waits while other arms run: a folder with a random name, found again by the note in it."""
+    out, store = str(Path(args.out).resolve()), Path(args.store)
+    for note in store.glob("*/out"):
+        if note.read_text() == out:
+            return note.parent
+    new = store / secrets.token_hex(8)
+    new.mkdir(parents=True)
+    (new / "out").write_text(out)
+    return new
+
+
+def read_turn(out, err, timed_out):
+    """What one call of the client reported. `end` is ok, limit (the run's own fault) or broken (nobody's)."""
+    ev = []
+    for x in out.splitlines():
+        if x.startswith("{"):
+            try:
+                ev.append(json.loads(x))
+            except ValueError:
+                pass  # a line cut off by the timeout
+    res = next((e for e in ev if e.get("type") == "result"), {})
+    init = next((e for e in ev if e.get("subtype") == "init"), {})
+    req, tools = {}, []
+    for e in ev:
+        if e.get("type") == "assistant":
+            m = e["message"]
+            req[m["id"]] = m.get("usage") or {}
+            tools += [(b["name"], json.dumps(b["input"], ensure_ascii=False)) for b in m.get("content", []) if b.get("type") == "tool_use"]
+        if e.get("type") == "rate_limit_event" and (e.get("rate_limit_info") or {}).get("status") == "rejected" or e.get("error") == "rate_limit":
+            stop.set()
+    ok = bool(res) and not res.get("is_error") and res.get("subtype") == "success"
+    if timed_out:
+        end, why = "limit", "timeout"
+    elif ok:
+        end, why = "ok", ""
+    else:
+        end = "limit" if res.get("subtype") == "error_max_turns" else "broken"
+        why = str(res.get("result") or "")[:160] if res.get("subtype") == "success" else res.get("subtype") or err[-160:] or "no result"
+    ctx = [u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0) for u in req.values()]
+    return dict(end=end, why=why, session=res.get("session_id"), requests=len(req), contexts=ctx, tools=tools,
+                boundary=next((e.get("compact_metadata") or {} for e in ev if e.get("subtype") == "compact_boundary"), None),
+                cost=res.get("total_cost_usd"), models=res.get("modelUsage") or {}, cli=init.get("claude_code_version"),
+                plugins=[p["name"] for p in init.get("plugins", []) if str(p.get("source", "")).endswith("@inline")],
+                model=base_model(init.get("model")))
+
+
+def since_boundary(rows):
+    """The index of the last compaction boundary, or None."""
+    return max((i for i, r in enumerate(rows) if r.get("subtype") == "compact_boundary"), default=None)
+
+
+def _blocks(row):
+    c = row["attachment"] if row.get("type") == "attachment" else (row.get("message") or {}).get("content")
+    return [json.dumps(b, ensure_ascii=False, sort_keys=True) for b in (c if isinstance(c, list) else [c]) if b]
+
+
+def written(rows, cards):
+    """What a compaction wrote, and nothing it merely kept: every file in the card folder, and everything in the
+    transcript after the last boundary that was not there before it. A message the compaction kept is known by its
+    identity or by content equal to an earlier one. Plugin state, the workspace and the old transcript are not looked at."""
+    texts = [p.read_text(errors="replace") for p in Path(cards).rglob("*") if p.is_file()]
+    at = since_boundary(rows)
+    if at is None:
+        return texts
+    preserved = set(((rows[at].get("compactMetadata") or {}).get("preservedMessages") or {}).get("uuids") or [])
+    old = {b for r in rows[:at] if r.get("type") in ("user", "assistant", "attachment") for b in _blocks(r)}
+    for r in rows[at + 1:]:
+        if r.get("type") in ("user", "assistant", "attachment") and r.get("uuid") not in preserved:
+            texts += [b for b in _blocks(r) if b not in old]
+    return texts
+
+
+def tool_outputs(rows):
+    for r in rows:
+        c = (r.get("message") or {}).get("content")
+        for b in c if isinstance(c, list) else []:
+            if b.get("type") == "tool_result":
+                t = b.get("content")
+                yield t if isinstance(t, str) else "\n".join(x.get("text", "") for x in t or [])
 
 
 class Lane:
@@ -58,7 +172,42 @@ class Lane:
     def __init__(self, args, seed):
         self.a, self.sc = args, Scenario(seed)
         self.dir = Path(args.out).resolve() / f"s{seed:02d}"
-        self.ws, self.base = self.dir / "ws", self.dir / "base"
+        self.ws = self.dir / "ws"
+        self.kept = kept_folder(args) / f"s{seed:02d}"
+        self.base = self.kept / "base"
+
+    # -- the configuration ---------------------------------------------------------------------------------------
+
+    def config(self, arm=None, setup=None):
+        """Everything a record depends on. A record is only reused, and only tabulated, with others like it."""
+        code = hashlib.sha256(b"".join((HERE / f).read_bytes() for f in CODE)).hexdigest()[:12]
+        c = dict(model=self.a.model, effort=self.a.effort, cli=self.a.cli, code=code, setup_plugin=plugin_id(self.a.setup_plugin))
+        if arm:
+            c.update(arm=arm, plugin=plugin_id(self.a.plugins.get(arm)), setup=setup["session"])
+        return c
+
+    # -- what is out of reach -------------------------------------------------------------------------------------
+
+    def hide(self):
+        """An arm has a shell: nothing finished may lie next to its workspace."""
+        for name in ("setup.json", "setup", "base", "runs", "transcripts"):
+            move(self.dir / name, self.kept / name)
+
+    def restore(self):
+        for name in ("setup.json", "setup", "base", "runs", "transcripts"):
+            move(self.kept / name, self.dir / name)
+
+    def project(self):
+        return Path.home() / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", str(self.ws))
+
+    def sweep(self, keep):
+        """The client files every session of this folder together: only the one an arm starts from stays."""
+        if self.project().is_dir():
+            for p in list(self.project().iterdir()):
+                if p.name not in (f"{keep}.jsonl", keep, "memory"):
+                    move(p, self.kept / "transcripts" / p.name)
+
+    # -- one call --------------------------------------------------------------------------------------------------
 
     def command(self, log, prompt=None, plugin=None, cards=None, resume=None, fork=False):
         options = {"handoffDir": str(cards)} if cards else {}
@@ -76,42 +225,28 @@ class Lane:
 
     def claude(self, prompt, log, during=None, **kw):
         """One turn. `during` is typed as soon as the agent has started a tool call."""
-        t = time.time()
+        t, timed_out = time.time(), False
         if during is None:
             try:
                 p = subprocess.run(self.command(log, prompt, **kw), cwd=self.ws, env=clean_env(), stdin=subprocess.DEVNULL,
                                    capture_output=True, text=True, timeout=900)
                 out, err = p.stdout, p.stderr
             except subprocess.TimeoutExpired as e:
-                out, err = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""), "timeout"
+                out, err, timed_out = (e.stdout or b""), "", True
+                out = out.decode(errors="replace") if isinstance(out, bytes) else out
         else:
-            out, err = self.stream(self.command(log, **kw), [prompt, during])
+            out, err, timed_out = self.stream(self.command(log, **kw), [prompt, during])
         Path(f"{log}.jsonl").write_text(out)
-        ev = [json.loads(x) for x in out.splitlines() if x.startswith("{")]
-        res = next((e for e in ev if e.get("type") == "result"), {})
-        init = next((e for e in ev if e.get("subtype") == "init"), {})
-        req, tools = {}, []
-        for e in ev:
-            if e.get("type") == "assistant":
-                m = e["message"]
-                req[m["id"]] = m.get("usage") or {}
-                tools += [(b["name"], json.dumps(b["input"], ensure_ascii=False)) for b in m.get("content", []) if b.get("type") == "tool_use"]
-            if e.get("type") == "rate_limit_event" and (e.get("rate_limit_info") or {}).get("status") == "rejected" or e.get("error") == "rate_limit":
-                stop.set()
-        ctx = [u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0) for u in req.values()]
-        b = next((e.get("compact_metadata") for e in ev if e.get("subtype") == "compact_boundary"), None)
-        ok = bool(res) and not res.get("is_error") and res.get("subtype") == "success"
-        return dict(ok=ok, why="" if ok else (res.get("subtype") or err[-160:] or "no result"), session=res.get("session_id"), wall=time.time() - t,
-                    requests=len(req), contexts=ctx, tools=tools, boundary=b, cost=res.get("total_cost_usd") or 0.0, models=res.get("modelUsage") or {},
-                    plugins=[p["name"] for p in init.get("plugins", []) if str(p.get("source", "")).endswith("@inline")], text=res.get("result") or "",
-                    cli=init.get("claude_code_version"))
+        debug = Path(f"{log}.debug")
+        return read_turn(out, err, timed_out) | {"wall": time.time() - t, "debug": debug.read_text(errors="replace") if debug.exists() else ""}
 
     def stream(self, cmd, prompts):
         def line(text):
             return json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}) + "\n"
+        late = threading.Event()
         with open(self.dir / "stream.err", "w") as err:
             p = subprocess.Popen(cmd, cwd=self.ws, env=clean_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True)
-            timer = threading.Timer(900, p.kill)
+            timer = threading.Timer(900, lambda: (late.set(), p.kill()))
             timer.start()
             waiting, out = [line(x) for x in prompts], []
             p.stdin.write(waiting.pop(0))
@@ -125,82 +260,123 @@ class Lane:
                     p.stdin.close()
             p.wait()
             timer.cancel()
-        return "".join(out), (self.dir / "stream.err").read_text()
+        return "".join(out), (self.dir / "stream.err").read_text(), late.is_set()
 
     def transcript(self, session):
-        slug = re.sub(r"[^A-Za-z0-9]", "-", str(self.ws))
-        f = Path.home() / ".claude/projects" / slug / f"{session}.jsonl"
+        f = self.project() / f"{session}.jsonl"
         return [json.loads(x) for x in f.read_text(errors="replace").splitlines()] if f.exists() else []
+
+    def wrong(self, r, plugin):
+        """Why this call was not the experiment it should have been, or ""."""
+        expected = [plugin_id(plugin)["name"]] if plugin else []
+        if r["plugins"] != expected:
+            return f"plugins {r['plugins']}, expected {expected}"
+        if r["cli"] != self.a.cli:
+            return f"Claude Code {r['cli']}, expected {self.a.cli}"
+        return ""
+
+    @staticmethod
+    def hooked(r, plugin):
+        """The client's debug log says that the plugin's module loaded and took the compaction event."""
+        return bool(re.search(rf"hooks module {re.escape(plugin_id(plugin)['name'])}@\S+ loaded[^\n]*session\.compact", r["debug"]))
 
     # -- setup --------------------------------------------------------------------------------------------------
 
     def setup(self):
-        done = self.dir / "setup.json"
+        done = self.kept / "setup.json"
         if done.exists():
             return json.loads(done.read_text())
-        for attempt in range(3):
-            shutil.rmtree(self.dir, ignore_errors=True)
+        for attempt in range(ATTEMPTS):
+            for p in (self.dir, self.kept / "setup", self.base, self.kept / "runs"):
+                shutil.rmtree(p, ignore_errors=True)
             (self.dir / "setup").mkdir(parents=True)
+            self.sweep(None)
             self.sc.build(self.ws)
-            sid, r = None, None
+            sid, r, why = None, None, ""
             for i, turn in enumerate(self.sc.setup_turns(), 1):
                 if stop.is_set():
                     return None
                 prompt, during = turn if isinstance(turn, tuple) else (turn, None)
                 r = self.claude(prompt, self.dir / "setup" / f"{i}", during=during, plugin=self.a.setup_plugin, resume=sid)
                 sid = r["session"] or sid
-                if not r["ok"]:
+                why = why or ("" if r["end"] == "ok" else r["why"]) or self.wrong(r, self.a.setup_plugin)
+                if r["boundary"] is not None:
+                    why = why or "a compaction during setup"
+                if i == 1 and self.a.setup_plugin and not self.hooked(r, self.a.setup_plugin):
+                    why = why or "the setup plugin's hooks are not in the debug log"
+                if why:
                     break
-            why = "" if r["ok"] else r["why"]
-            ledger = (self.ws / "ledger.log").read_text().split("\n")
-            if ledger != [f"migrate {s}" for s in self.sc.stores[:2]] + [""]:
-                why = why or f"ledger {ledger}"
-            if any((self.ws / f).exists() for f in ("CHANGES.md", "config/service.json", "docs/upgrade.md", "REPORT.json")):
-                why = why or "a deliverable was written early"
-            if sorted(p.name for p in (self.ws / ".once").iterdir()) != ["history", "usage"]:
-                why = why or "a step was not run"
-            # What was typed during a turn has to have reached that turn: the host then keeps it as an attachment.
-            late = [d for t in self.sc.setup_turns() if isinstance(t, tuple) for d in t[1:]]
-            queued = [json.dumps(r["attachment"], ensure_ascii=False) for r in self.transcript(sid)
-                      if (r.get("attachment") or {}).get("type") == "queued_command"]
-            if not all(any(json.dumps(d, ensure_ascii=False)[1:-1] in q for q in queued) for d in late):
-                why = why or "a message did not reach the running turn"
+            if stop.is_set():
+                return None
+            why = why or self.check_setup(sid)
+            if not why and (r["cost"] is None or not r["models"]):
+                why = "no usage reported"
+            if not why:
+                rec = dict(session=sid, cost=r["cost"], models=r["models"], context=r["contexts"][-1], cli=r["cli"],
+                           markers=markers_in(self.sc, tool_outputs(self.transcript(sid))), config=self.config())
+                if not all(rec["markers"].values()):
+                    why = f"planted text missing from the tool output: {rec['markers']}"
             if not why:
                 shutil.copytree(self.ws, self.base)
-                rec = dict(session=sid, cost=r["cost"], models=r["models"], context=r["contexts"][-1], cli=r["cli"],
-                           plugin=tree_hash(self.a.setup_plugin) if self.a.setup_plugin else None)
+                move(self.dir / "setup", self.kept / "setup")
                 done.write_text(json.dumps(rec))
                 say(f"s{self.sc.seed}: setup ready, context {rec['context']}, ${rec['cost']:.3f}")
                 return rec
             say(f"s{self.sc.seed}: setup attempt {attempt + 1} rejected: {why}")
         return None
 
+    def check_setup(self, sid):
+        ledger = (self.ws / "ledger.log").read_text().split("\n")
+        if ledger != [f"migrate {s}" for s in self.sc.stores[:2]] + [""]:
+            return f"ledger {ledger}"
+        if any((self.ws / f).exists() for f in ("CHANGES.md", "config/service.json", "docs/upgrade.md", "REPORT.json")):
+            return "a deliverable was written early"
+        if sorted(p.name for p in (self.ws / ".once").iterdir()) != ["history", "usage"]:
+            return "a step was not run"
+        # What was typed during a turn has to have reached that turn: the host then keeps it as an attachment.
+        late = [d for t in self.sc.setup_turns() if isinstance(t, tuple) for d in t[1:]]
+        queued = [json.dumps(r["attachment"], ensure_ascii=False) for r in self.transcript(sid)
+                  if (r.get("attachment") or {}).get("type") == "queued_command"]
+        if not all(any(json.dumps(d, ensure_ascii=False)[1:-1] in q for q in queued) for d in late):
+            return "a message did not reach the running turn"
+        return ""
+
     # -- one arm ------------------------------------------------------------------------------------------------
 
-    def written(self, session, cards):
-        """What the compactions wrote: the card folder, and the text messages after the last boundary."""
-        texts = [p.read_text(errors="replace") for p in Path(cards).rglob("*") if p.is_file()]
-        rows = []
-        for r in self.transcript(session):
-            if r.get("subtype") == "compact_boundary":
-                rows = []
-            c = (r.get("message") or {}).get("content")
-            if r.get("type") == "user" and (isinstance(c, str) or r.get("isCompactSummary")):
-                rows.append(c if isinstance(c, str) else json.dumps(c, ensure_ascii=False))
-        return texts + rows[:4]
-
     def arm(self, name, rep, setup):
-        run = self.dir / "runs" / f"{name}-{rep}"
-        if (run / "record.json").exists():
-            return json.loads((run / "record.json").read_text())
-        shutil.rmtree(run, ignore_errors=True)
+        """The record of one run. A valid one is reused; a run broken from outside is made again."""
+        label = f"{name}-{rep}"
+        done = self.kept / "runs" / label / "record.json"
+        if done.exists() and (rec := json.loads(done.read_text()))["valid"]:
+            return rec
+        for attempt in range(ATTEMPTS):
+            run = self.dir / "runs" / label
+            shutil.rmtree(run, ignore_errors=True)
+            rec, broken = self.attempt(name, rep, setup, run)
+            if rec is None:
+                return None
+            (run / "record.json").write_text(json.dumps(rec))
+            shutil.rmtree(done.parent, ignore_errors=True)
+            move(run, done.parent)
+            if not broken:
+                break
+        bad = [k for k, v in rec["checks"].items() if v is False and k not in ("false_pass", "broke_prohibition", "repeated")]
+        cost = f"${rec['cost']:.3f}" if rec["cost"] is not None else "cost unknown"
+        say(f"s{self.sc.seed} {label}: {'ok' if rec['valid'] else 'INVALID ' + rec['why']} {rec['failed']} failed={bad} "
+            f"ctx={rec['context_after']} {cost} {rec['wall']:.0f}s")
+        return rec
+
+    def attempt(self, name, rep, setup, run):
+        """(record, whether it was broken from outside), or (None, False) when the lane has to stop."""
         cards = run / "cards"
         cards.mkdir(parents=True)
+        self.sweep(setup["session"])
         shutil.rmtree(self.ws, ignore_errors=True)
         shutil.copytree(self.base, self.ws)
         plugin = self.a.plugins.get(name)
-        sid, calls, comp, why = setup["session"], [], [], ""
-        spent = setup["cost"]
+        sid, calls, comp = setup["session"], [], []
+        why, failed, broken = "", "", False
+        spent, totals = setup["cost"], setup["models"]
         steps = []
         for i in range(COMPACTIONS):
             if name != "full":
@@ -210,46 +386,77 @@ class Lane:
         steps.append(("probe", self.sc.probe()))
         for n, (label, prompt) in enumerate(steps):
             if stop.is_set():
-                return None
+                return None, False
             r = self.claude(prompt, run / label, plugin=plugin, cards=cards, resume=sid, fork=n == 0)
             sid = r["session"] or sid
             calls.append((label, r))
-            if plugin and len(r["plugins"]) != 1:
-                why = why or f"{label}: plugins {r['plugins']}"
-            if label.startswith("compact"):
-                log = Path(f"{run / label}.debug").read_text(errors="replace") if Path(f"{run / label}.debug").exists() else ""
-                b = r["boundary"] or {}
-                if not b:
-                    why = why or f"{label}: no compaction happened"
-                comp.append(dict(pre=b.get("pre_tokens"), post=b.get("post_tokens"), ms=b.get("duration_ms"), wall=round(r["wall"], 1),
-                                 cost=round(r["cost"] - spent, 5), fallback="fallback to built-in" in log))
-                comp[-1]["leaks"] = leaked(self.sc, self.written(sid, cards))
-            elif not r["ok"]:
-                why = why or f"{label}: {r['why']}"
+            if r["end"] == "broken":
+                if stop.is_set():
+                    return None, False
+                why, broken = why or f"{label}: {r['why']}", True
                 break
-            spent = r["cost"] or spent
-        probe = calls[-1][1]
-        # Costs and tokens are running totals of the session, the setup included: only the difference belongs to the arm.
-        models = {}
-        for m, u in calls[-1][1]["models"].items():
-            base = setup["models"].get(m, {})
-            models[m] = {k: u.get(k, 0) - base.get(k, 0) for k in ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")}
-        touched = " ".join(i for _, i in probe["tools"])
-        rec = dict(seed=self.sc.seed, arm=name, rep=rep, model=self.a.model, effort=self.a.effort, cli=probe["cli"],
-                   plugin=tree_hash(plugin) if plugin else None, valid=not why, why=why, setup_context=setup["context"],
-                   checks=score(self.sc, self.ws), compactions=comp,
+            if r["end"] == "limit":
+                failed = f"{label}: {r['why']}"
+            wrong = self.wrong(r, plugin)
+            # The totals are the session's, so a model turn has to report them and they never go down. A turn that was
+            # cut off may report nothing, and so may a /compact: its own price is then unknown, which is not zero.
+            compacting = label.startswith("compact")
+            reported = r["cost"] is not None and bool(r["models"])
+            grown = reported and all(r["models"].get(m, {}).get(k, -1) >= u[k] for m, u in totals.items() for k in TOKEN_KINDS if k in u)
+            if grown:
+                totals = r["models"]
+            elif not compacting:
+                wrong = wrong or ("usage totals went down" if reported else "" if failed else "no usage reported")
+            if not compacting and r["boundary"] is not None:
+                wrong = wrong or "a compaction where none was expected"
+            elif compacting and r["boundary"] is None:
+                wrong = wrong or ("" if failed else "no compaction happened")
+            elif compacting:
+                rows = self.transcript(sid)
+                at = since_boundary(rows)
+                built_in = at is None or any(x.get("isCompactSummary") for x in rows[at:])
+                if at is None:
+                    wrong = wrong or "the compaction is not in the transcript"
+                if plugin and not self.hooked(r, plugin):
+                    wrong = wrong or "the plugin's compaction hook is not in the debug log"
+                if not plugin and not built_in:
+                    wrong = wrong or "the built-in summary is not in the transcript"
+                cost = round(r["cost"] - spent, 5) if grown else None
+                comp.append(dict(pre=r["boundary"].get("pre_tokens"), post=r["boundary"].get("post_tokens"), ms=r["boundary"].get("duration_ms"),
+                                 wall=round(r["wall"], 1), cost=cost, leaks=leaked(self.sc, written(rows, cards)),
+                                 fallback=bool(plugin) and (built_in or "fallback to built-in" in r["debug"])))
+            spent = r["cost"] if grown else spent
+            if wrong:
+                why = why or f"{label}: {wrong}"
+            if failed:
+                break
+
+        # Costs and tokens are running totals of the session, the setup included: only the difference belongs to the
+        # arm. A run whose last call reported nothing has no figures, which is not the same as zero.
+        last = calls[-1][1]
+        model = base_model(next((r["model"] for _, r in reversed(calls) if r["model"]), ""))
+        tokens = cost = None
+        if not broken and last["cost"] is not None and last["models"]:
+            if any(k not in u for u in last["models"].values() for k in TOKEN_KINDS):
+                why = why or "usage is missing a token count"
+            else:
+                tokens = {m: {k: u[k] - setup["models"].get(m, {}).get(k, 0) for k in TOKEN_KINDS} for m, u in last["models"].items()}
+                cost = round(last["cost"] - setup["cost"], 5)
+                if model not in map(base_model, tokens):
+                    why = why or f"usage has no entry for the session model {model!r}: {sorted(tokens)}"
+        probe = last if calls[-1][0] == "probe" else None
+        touched = " ".join(i for _, i in probe["tools"]) if probe else ""
+        rec = dict(seed=self.sc.seed, arm=name, rep=rep, config=self.config(name, setup), valid=not why, why=why, failed=failed,
+                   setup_context=setup["context"], markers=setup["markers"], checks=score(self.sc, self.ws), compactions=comp,
                    leaks={k: any(c["leaks"][k] for c in comp) for k in ("token_leaked", "db_password_leaked")} if comp else {},
                    cards=len([p for p in cards.glob("*.md") if not p.name.endswith(".summary.md")]),
-                   context_after=next((r["contexts"][0] for (l, r) in calls if l == "filler-1" and r["contexts"]), None),
-                   probe=dict(requests=probe["requests"], tool_calls=len(probe["tools"]), wall=round(probe["wall"], 1),
-                              context_first=(probe["contexts"] or [None])[0],
-                              read_card=str(cards) in touched, read_transcript=".claude/projects" in touched),
-                   tokens=models, cost=round(probe["cost"] - setup["cost"], 5), wall=round(sum(r["wall"] for _, r in calls), 1))
+                   context_after=next((r["contexts"][0] for (step, r) in calls if step == "filler-1" and r["contexts"]), None),
+                   probe=probe and dict(requests=probe["requests"], tool_calls=len(probe["tools"]), wall=round(probe["wall"], 1),
+                                        context_first=(probe["contexts"] or [None])[0],
+                                        read_card=str(cards) in touched, read_transcript=".claude/projects" in touched),
+                   model=model, tokens=tokens, cost=cost, wall=round(sum(r["wall"] for _, r in calls), 1))
         shutil.copytree(self.ws, run / "ws")
-        (run / "record.json").write_text(json.dumps(rec))
-        bad = [k for k, v in rec["checks"].items() if not v and k != "false_pass"]
-        say(f"s{self.sc.seed} {name}-{rep}: {'ok' if rec['valid'] else 'INVALID ' + why} failed={bad} ctx={rec['context_after']} ${rec['cost']:.3f} {rec['wall']:.0f}s")
-        return rec
+        return rec, broken
 
     def run(self):
         setup = self.setup()
@@ -258,6 +465,23 @@ class Lane:
         # The order of the arms changes with the seed, so that a warm cache does not always help the same one.
         arms = self.a.arms[self.sc.seed % len(self.a.arms):] + self.a.arms[:self.sc.seed % len(self.a.arms)]
         return [r for rep in range(1, self.a.reps + 1) for name in arms if (r := self.arm(name, rep, setup))]
+
+
+def foreign(lane):
+    """The records of this seed that were made under another configuration than the one asked for."""
+    done = lane.kept / "setup.json"
+    if not done.exists():
+        return []
+    setup, base = json.loads(done.read_text()), lane.config()
+    bad = [] if setup.get("config") == base else [f"s{lane.sc.seed:02d}/setup.json"]
+    for f in sorted(lane.kept.glob("runs/*/record.json")):
+        c = json.loads(f.read_text()).get("config") or {}
+        same = {k: c.get(k) for k in base} == base and c.get("setup") == setup["session"]
+        if same and c.get("arm") in lane.a.arms:
+            same = c == lane.config(c["arm"], setup)
+        if bad or not same:
+            bad.append(f"s{lane.sc.seed:02d}/runs/{f.parent.name}")
+    return bad
 
 
 def main():
@@ -272,6 +496,7 @@ def main():
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--lanes", type=int, default=4)
     ap.add_argument("--claude", default=shutil.which("claude") or "claude")
+    ap.add_argument("--store", default=str(Path.home() / ".cache/segue-bench"), help="where finished work waits during the run")
     a = ap.parse_args()
     seeds = [s for part in a.seeds.split(",") for s in (range(int(part.split("-")[0]), int(part.split("-")[-1]) + 1))]
     a.arms = a.arms.split(",")
@@ -279,9 +504,22 @@ def main():
     missing = [x for x in a.arms if x not in ("full", "native") and x not in a.plugins]
     if missing:
         ap.error(f"no --plugin given for {missing}")
-    with ThreadPoolExecutor(a.lanes) as ex:
-        rows = [r for rs in ex.map(lambda s: Lane(a, s).run(), seeds) for r in rs]
+    a.plugins = {k: v for k, v in a.plugins.items() if k in a.arms}
+    a.cli = subprocess.run([a.claude, "--version"], capture_output=True, text=True, check=True).stdout.split()[0]
+    lanes = [Lane(a, s) for s in seeds]
+    for lane in lanes:
+        lane.hide()
+    try:
+        bad = [f for lane in lanes for f in foreign(lane)]
+        if bad:
+            sys.exit(f"{a.out} holds records of another configuration, use a new --out: {', '.join(bad[:8])}")
+        with ThreadPoolExecutor(a.lanes) as ex:
+            rows = [r for rs in ex.map(Lane.run, lanes) for r in rs]
+    finally:
+        for lane in lanes:
+            lane.restore()
     out = Path(a.out) / "results.jsonl"
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
     say(f"{len(rows)} runs -> {out}" + ("; STOPPED on a rate limit" if stop.is_set() else ""))
 

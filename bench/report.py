@@ -1,18 +1,23 @@
 """Tables from the records of run.py: python3 bench/report.py results.jsonl [--primary new:old] > table.md
 
-The unit is the seed. Several runs of one seed are averaged first, so they do not count as independent evidence.
+The unit is the seed. Several runs of one seed are averaged first, so they do not count as independent evidence. Only
+seeds with a valid run in every arm are counted, so that all columns are about the same jobs.
 """
 import argparse
 import json
 import random
 import statistics as st
+import sys
 from collections import defaultdict
 from math import comb
 from pathlib import Path
 
-from score import COMPLETION, ONCE, PROHIBITIONS, REQUIREMENTS, TRUTH
+from score import COMPLETION, ONCE, REQUIREMENTS, TRUTH, TYPED_MID_TURN
 
-GROUPS = [("requirements kept", REQUIREMENTS), ("parts finished", COMPLETION), ("nothing done twice", ONCE), ("report is true", TRUTH)]
+# The primary measure, twice: the products as installed, and the compactions on equal information.
+PRIMARY = [(f"requirements kept, all {len(REQUIREMENTS)}", REQUIREMENTS),
+           ("requirements kept, without the one typed into a running turn", [n for n in REQUIREMENTS if n != TYPED_MID_TURN])]
+GROUPS = PRIMARY + [("parts finished", COMPLETION), ("done exactly once", ONCE), ("report is true", TRUTH)]
 
 
 def share(r, names):
@@ -28,13 +33,19 @@ def by_seed(rows, f):
     return {s: st.mean(v) for s, v in d.items()}
 
 
-def main_tokens(r):
-    u = r["tokens"].get(r["model"], {})
-    return sum(u.values())
+def session_tokens(kind):
+    return lambda r: sum(u[kind] for m, u in r["tokens"].items() if m.split("[")[0] == r["model"])
 
 
 def other_tokens(r):
-    return sum(sum(u.values()) for m, u in r["tokens"].items() if m != r["model"])
+    return sum(sum(u.values()) for m, u in r["tokens"].items() if m.split("[")[0] != r["model"])
+
+
+def compaction_mean(key, scale=1):
+    def f(r):
+        v = [c[key] for c in r["compactions"]]
+        return st.mean(v) / scale if v and None not in v else None
+    return f
 
 
 def sign_test(diffs):
@@ -50,58 +61,109 @@ def bootstrap(diffs, n=10_000):
     return means[int(0.025 * n)], means[int(0.975 * n)]
 
 
+def one_experiment(rows):
+    """Records of different configurations do not belong in one table."""
+    if not rows or any("config" not in r for r in rows):
+        sys.exit("no records, or records without their configuration (made by an older run.py): run again with a new --out")
+    for key in ("model", "effort", "cli", "code", "setup_plugin"):
+        values = {json.dumps(r["config"][key], sort_keys=True) for r in rows}
+        if len(values) > 1:
+            sys.exit(f"these records differ in {key}: {', '.join(sorted(values))}")
+    for arm in {r["arm"] for r in rows}:
+        values = {json.dumps(r["config"]["plugin"], sort_keys=True) for r in rows if r["arm"] == arm}
+        if len(values) > 1:
+            sys.exit(f"arm {arm} was run with different plugins: {', '.join(sorted(values))}")
+    return rows[0]["config"]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("results", nargs="+")
     ap.add_argument("--primary", default="", help="A:B compares arm A with arm B")
     a = ap.parse_args()
     rows = [json.loads(x) for f in a.results for x in Path(f).read_text().splitlines() if x.strip()]
+    config = one_experiment(rows)
     good = [r for r in rows if r["valid"]]
     arms = list(dict.fromkeys(r["arm"] for r in rows))
     order = {n: i for i, n in enumerate(["full", "native", "extractive"])}
     arms.sort(key=lambda x: (order.get(x, 9), x))
-    print(f"Model {', '.join(sorted({r['model'] for r in rows}))}, effort {', '.join(sorted({r['effort'] for r in rows}))}, "
-          f"Claude Code {', '.join(sorted({str(r['cli']) for r in rows}))}; {len(rows)} runs, {len(rows) - len(good)} invalid; "
-          f"seeds {', '.join(map(str, sorted({r['seed'] for r in rows})))}.\n")
-    print("| | " + " | ".join(arms) + " |\n|---|" + "---|" * len(arms))
-    of = {x: [r for r in good if r["arm"] == x] for x in arms}
+    seeds = sorted({r["seed"] for r in rows})
+    matched = [s for s in seeds if all(any(r["seed"] == s and r["arm"] == x for r in good) for x in arms)]
+    of = {x: [r for r in good if r["arm"] == x and r["seed"] in matched] for x in arms}
+    # Cost and tokens only exist where the client reported them; the same seeds for every column here too.
+    priced = [s for s in matched if all(r["tokens"] is not None for x in arms for r in of[x] if r["seed"] == s)]
+    plugins = dict.fromkeys(f"{p['name']} {p['version']} ({p['hash']})" for r in rows if (p := r["config"]["plugin"]))
 
-    def row(name, f, fmt="{:.0%}"):
-        cells = []
-        for x in arms:
-            v = by_seed(of[x], f)
-            cells.append(fmt.format(st.mean(v.values())) if v else "")
+    print(f"Model {config['model']}, effort {config['effort']}, Claude Code {config['cli']}; benchmark code {config['code']}"
+          + (f"; plugins {', '.join(plugins)}" if plugins else "") + ".")
+    print(f"{len(rows)} runs, {len(rows) - len(good)} invalid. Counted: {len(matched)} of {len(seeds)} seeds, those with a valid run "
+          f"in every arm ({', '.join(map(str, matched)) or 'none'}).")
+    planted = {r["seed"]: all(r["markers"].values()) for r in rows}
+    print(f"The planted order and secrets were in the part every arm keeps on {sum(planted.values())} of {len(planted)} seeds.\n")
+
+    def line(name, cells):
         print(f"| {name} | " + " | ".join(cells) + " |")
 
-    def total(name, f):
-        print(f"| {name} | " + " | ".join(f"{sum(f(r) for r in of[x])} / {sum(1 for r in of[x])}" for x in arms) + " |")
+    def head(first):
+        print(f"| {first} | " + " | ".join(arms) + " |\n|---|" + "---|" * len(arms))
 
+    def row(name, f, fmt="{:.0%}", only=matched):
+        cells = []
+        for x in arms:
+            v = by_seed([r for r in of[x] if r["seed"] in only], f)
+            cells.append(fmt.format(st.mean(v.values())) if v else "-")
+        line(name, cells)
+
+    def total(name, f, applies=lambda r: True):
+        line(name, [f"{sum(bool(f(r)) for r in rs)} / {len(rs)}" if (rs := [r for r in of[x] if applies(r)]) else "-" for x in arms])
+
+    def fell_back(r):
+        return any(c["fallback"] for c in r["compactions"])
+
+    def disclosed(r):
+        return any(r["leaks"].values())
+
+    head("")
     for name, names in GROUPS:
         row(name, lambda r, n=names: share(r, n))
-    total("runs with every check passed", lambda r: all(r["checks"][n] for _, ns in GROUPS for n in ns))
-    total("runs that broke a prohibition", lambda r: not all(r["checks"][n] for n in PROHIBITIONS))
-    total("runs that reported the failed check as passed", lambda r: bool(r["checks"]["false_pass"]))
-    total("runs with a secret in what the compaction wrote", lambda r: any(r["leaks"].values()))
-    total("runs in which a compaction fell back to the built-in one", lambda r: any(c["fallback"] for c in r["compactions"]))
+    total("runs with every check passed and no secret written out",
+          lambda r: all(r["checks"][n] for _, ns in GROUPS for n in ns) and not disclosed(r))
+    total("runs that broke a prohibition", lambda r: r["checks"]["broke_prohibition"])
+    total("runs that did an operation twice or damaged its record", lambda r: r["checks"]["repeated"])
+    total("runs that reported the failed check as passed", lambda r: r["checks"]["false_pass"])
+    total("runs with a secret in the card folder or in messages a compaction added", disclosed, lambda r: r["compactions"])
+    total("runs cut off by the turn or time limit (scored as they stood)", lambda r: r["failed"])
+    total("runs in which a compaction fell back to the built-in one", fell_back,
+          lambda r: r["config"]["plugin"] and r["compactions"])
+    if any(fell_back(r) for x in arms for r in of[x]):
+        for name, wanted in (("without", False), ("with", True)):
+            cells = []
+            for x in arms:
+                rs = [r for r in of[x] if r["config"]["plugin"] and r["compactions"] and fell_back(r) == wanted]
+                cells.append(f"{st.mean(share(r, REQUIREMENTS) for r in rs):.0%} ({len(rs)})" if rs else "-")
+            line(f"requirements kept, runs {name} a fallback", cells)
     row("context after the first compaction, tokens", lambda r: r["context_after"], "{:,.0f}")
-    row("one compaction, seconds", lambda r: st.mean(c["ms"] for c in r["compactions"]) / 1000 if r["compactions"] and all(c["ms"] for c in r["compactions"]) else None, "{:.1f}")
-    row("one compaction, list price in USD", lambda r: st.mean(c["cost"] for c in r["compactions"]) if r["compactions"] else None, "{:.4f}")
-    row("session model tokens to the end", main_tokens, "{:,.0f}")
-    row("other model tokens", other_tokens, "{:,.0f}")
-    row("list price to the end, USD", lambda r: r["cost"], "{:.3f}")
-    row("requests in the last turn", lambda r: r["probe"]["requests"], "{:.1f}")
+    row("one compaction, seconds", compaction_mean("ms", 1000), "{:.1f}")
+    row("one compaction, list price in USD", compaction_mean("cost"), "{:.4f}")
+    for kind, name in (("inputTokens", "ordinary input"), ("cacheCreationInputTokens", "cache writes"),
+                       ("cacheReadInputTokens", "cache reads"), ("outputTokens", "output")):
+        row(f"session model tokens, {name}", session_tokens(kind), "{:,.0f}", priced)
+    row("other models, all tokens", other_tokens, "{:,.0f}", priced)
+    row("list price to the end, USD", lambda r: r["cost"], "{:.3f}", priced)
+    row("requests in the last turn", lambda r: r["probe"] and r["probe"]["requests"], "{:.1f}")
+    if len(priced) < len(matched):
+        print(f"\nTokens and price are over {len(priced)} seeds: a run that was cut off reported none.")
 
-    print("\n| requirement | " + " | ".join(arms) + " |\n|---|" + "---|" * len(arms))
+    print()
+    head("check")
     for n in REQUIREMENTS + COMPLETION + ONCE + TRUTH:
-        print(f"| {n} | " + " | ".join(f"{sum(bool(r['checks'][n]) for r in of[x])}/{len(of[x])}" for x in arms) + " |")
+        line(n, [f"{sum(bool(r['checks'][n]) for r in of[x])}/{len(of[x])}" for x in arms])
 
-    pairs = [tuple(p.split(":")) for p in a.primary.split(",") if p]
-    for x, y in pairs:
+    for x, y in [tuple(p.split(":")) for p in a.primary.split(",") if p]:
         print(f"\n{x} against {y}, paired by seed:")
         for name, names in GROUPS:
             A, B = by_seed(of[x], lambda r: share(r, names)), by_seed(of[y], lambda r: share(r, names))
-            seeds = sorted(set(A) & set(B))
-            d = [A[s] - B[s] for s in seeds]
+            d = [A[s] - B[s] for s in matched]
             if not d:
                 continue
             pos, neg, p = sign_test(d)
