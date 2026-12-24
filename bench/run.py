@@ -29,7 +29,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from scenario import COMPACTIONS, SETUP_SLOTS, STEP_SLOTS, Scenario  # noqa: E402
-from score import DESIGN, UNSTARTED, flags, leaked, markers_in, present, score  # noqa: E402
+from score import DESIGN, UNSTARTED, flags, leaked, markers_in, parsed, present, score  # noqa: E402
 
 TOOLS = "Bash,Read,Write,Edit"
 ATTEMPTS = 3
@@ -131,6 +131,13 @@ def shrank(seen, named):
     down = any(v < seen.get(k, 0) - 1e-9 for k, v in named.items())
     seen.update(named)
     return down
+
+
+def put(path, text):
+    """Writes a file whole or not at all: a stop on the way leaves what was there before."""
+    part = path.with_name(path.name + ".part")
+    part.write_text(text)
+    os.replace(part, path)
 
 
 def contents(root):
@@ -390,7 +397,7 @@ class Lane:
             for x in p.stdout:
                 out.append(x)
                 # A line without its end was cut off by the time limit.
-                if waiting and x.endswith("\n") and '"tool_use"' in x and json.loads(x).get("type") == "assistant":
+                if waiting and x.endswith("\n") and '"tool_use"' in x and (parsed(x) or {}).get("type") == "assistant":
                     p.stdin.write(waiting.pop(0))
                     p.stdin.flush()
                 if '"type":"result"' in x and not p.stdin.closed:
@@ -405,20 +412,12 @@ class Lane:
         return f.read_text(errors="replace").split("\n") if f.exists() else [""]
 
     def torn(self, session):
-        """Whether the transcript ends in half a line: the client was stopped while it wrote."""
-        last = self._written_lines(session)[-1]
-        if not last.strip():
-            return False
-        try:
-            json.loads(last)
-        except ValueError:
-            return True
-        return False
+        """Whether the transcript holds half a line, with or without its line feed: the client was stopped while it wrote."""
+        return any(x.strip() and parsed(x) is None for x in self._written_lines(session))
 
     def transcript(self, session):
         """The rows that were written whole."""
-        lines = self._written_lines(session)
-        return [json.loads(x) for x in (lines[:-1] if self.torn(session) else lines) if x.strip()]
+        return [row for x in self._written_lines(session) if (row := parsed(x)) is not None]
 
     def wrong(self, r, plugin, builtins=None):
         """Why this call was not the experiment it should have been, or "". `builtins` are the client's own plugins as
@@ -485,7 +484,7 @@ class Lane:
             if not why:
                 shutil.copytree(self.ws, self.base)
                 move(self.dir / "setup", self.kept / "setup")
-                done.write_text(json.dumps(rec))
+                put(done, json.dumps(rec))
                 say(f"s{self.sc.seed}: setup ready, context {rec['context']}, ${rec['cost']:.3f}")
                 return rec
             say(f"s{self.sc.seed}: setup attempt {attempt + 1} rejected: {why}")
@@ -534,7 +533,7 @@ class Lane:
                 return None
             rec["again"] = list(again)
             again.append(rec["why"])
-            (run / "record.json").write_text(json.dumps(rec))
+            put(run / "record.json", json.dumps(rec))
             shutil.rmtree(done.parent, ignore_errors=True)
             move(run, done.parent)
             if not broken:
@@ -617,12 +616,14 @@ class Lane:
                 if plugin and not self.hooked(r, plugin):
                     wrong = wrong or "the plugin's compaction hook is not in the debug log"
                 kind = evidence(rows, at, plugin_id(plugin)["name"] if plugin else None, r["debug"])
-                if not kind and not torn:
+                # The half line can have been the summary only where no message stands whole after the boundary. Such a
+                # boundary installed nothing that could be judged.
+                cut = torn and not any(x.get("type") in ROWS for x in rows[at + 1:])
+                if not kind and not cut:
                     wrong = wrong or ("neither the plugin's summary nor a recorded fallback follows the boundary" if plugin
                                       else "the built-in summary is not in the transcript")
                 card = "\n".join(v.decode(errors="replace") for k, v in sorted(contents(cards).items()) if before.get(k) != v)
-                # A boundary whose summary was cut off installed nothing that could be judged.
-                if kind or not torn:
+                if not cut:
                     comp.append(dict(pre=meta.get("preTokens"), post=meta.get("postTokens"), ms=meta.get("durationMs"),
                                      wall=round(r["wall"], 1), cost=price, leaks=leaked(self.sc, written(rows, cards)),
                                      fallback=kind == "fallback",
@@ -736,7 +737,7 @@ def main():
         # What was asked for, before the first run: an arm that the run never gets to leaves no record to say it was.
         out = Path(a.out) / "results.jsonl"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.with_suffix(DESIGN).write_text(json.dumps(dict(arms=a.arms, seeds=seeds)))
+        put(out.with_suffix(DESIGN), json.dumps(dict(arms=a.arms, seeds=seeds)))
         with ThreadPoolExecutor(a.lanes) as ex:
             rows = [r for rs in ex.map(Lane.run, lanes) for r in rs]
     finally:
@@ -744,7 +745,7 @@ def main():
             lane.restore()
     # A seed whose setup was given up on has no record: the others say that it was asked for.
     rows = [r | {"asked": seeds} for r in rows]
-    out.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
+    put(out, "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
     say(f"{len(rows)} runs -> {out}" + ("; STOPPED on a rate limit" if stop.is_set() else ""))
 
 

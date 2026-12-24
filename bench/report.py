@@ -13,7 +13,7 @@ from collections import defaultdict
 from math import comb
 from pathlib import Path
 
-from score import COMPLETION, DESIGN, ONCE, REQUIREMENTS, TRUTH, TYPED_MID_TURN, UNSTARTED
+from score import COMPLETION, DESIGN, ONCE, REQUIREMENTS, TRUTH, TYPED_MID_TURN, UNSTARTED, parsed
 
 # The primary measure, twice: all requirements, and without the instruction that a plugin's arm gets only by recording
 # typed prompts.
@@ -87,17 +87,40 @@ def one_experiment(rows):
     return rows[0]["config"]
 
 
+def read(results):
+    """The records and designs of the results files, and what a stop left unfinished in them. A record or a design that
+    was cut off is not used."""
+    rows, designs, stopped = [], [], []
+    for f in map(Path, results):
+        d = f.with_suffix(DESIGN)
+        design = parsed(d.read_text()) if d.exists() else None
+        if design:
+            designs.append(design)
+        if d.exists() and not f.exists():
+            why = f"{f.name} was not written"
+        else:
+            got = [parsed(x) for x in f.read_text(errors="replace").splitlines() if x.strip()]
+            rows += [r for r in got if r is not None]
+            if None not in got:
+                continue
+            why = f"{f.name} is cut off, its whole records: {len(got) - got.count(None)}"
+        kept = sum(parsed(p.read_text(errors="replace")) is not None for p in f.parent.glob("s*/runs/*/record.json"))
+        stopped.append(f"The run was interrupted: {why}; finished runs recorded under {f.parent}: {kept}. To go on, run the same "
+                       "run.py command with the same --out (and --store, if one was given): finished setups and runs are reused.")
+    return rows, designs, stopped
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("results", nargs="+")
     ap.add_argument("--primary", default="", help="A:B compares arm A with arm B")
     a = ap.parse_args()
-    rows = [json.loads(x) for f in a.results for x in Path(f).read_text().splitlines() if x.strip()]
-    designs = [json.loads(p.read_text()) for f in a.results if (p := Path(f).with_suffix(DESIGN)).exists()]
+    rows, designs, stopped = read(a.results)
     asked_arms = {x for d in designs for x in d["arms"]} | {x for r in rows for x in r.get("asked_arms", [])}
     asked_seeds = {s for d in designs for s in d["seeds"]} | {s for r in rows for s in r.get("asked", [])}
-    if not rows and designs:
-        sys.exit(f"no run at all: asked for arms {', '.join(sorted(asked_arms))} and seeds {', '.join(map(str, sorted(asked_seeds)))}")
+    if not rows and (designs or stopped):
+        asked = f"asked for arms {', '.join(sorted(asked_arms))} and seeds {', '.join(map(str, sorted(asked_seeds)))}" if designs else ""
+        sys.exit("\n".join(stopped + [f"no run at all: {asked}" if asked else "no run at all"]))
     config = one_experiment(rows)
     good = [r for r in rows if r["valid"]]
     arms = list(dict.fromkeys([r["arm"] for r in rows] + sorted(asked_arms)))
@@ -111,6 +134,8 @@ def main():
               if all(r["tokens"] is not None and r["cost"] is not None for x in arms for r in of[x] if r["seed"] == s)]
     plugins = dict.fromkeys(f"{p['name']} {p['version']} ({p['hash']})" for r in rows if (p := r["config"]["plugin"]))
 
+    for notice in stopped:
+        print(notice + "\n")
     print(f"Model {config['model']}, effort {config['effort']}, Claude Code {config['cli']}; benchmark code {config['code']}"
           + (f"; plugins {', '.join(plugins)}" if plugins else "") + ".")
     print("This compares products on one scenario, not summaries given the same input. The instruction typed while a turn was "

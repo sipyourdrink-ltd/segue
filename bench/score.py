@@ -41,12 +41,17 @@ def _text(path):
         return ""
 
 
-def _json(path):
+def parsed(text):
+    """The value of a JSON text, or None where it does not parse, as where a stop cut it off."""
     try:
-        v = json.loads(_text(path))
-        return v if isinstance(v, dict) else {}
+        return json.loads(text)
     except ValueError:
-        return {}
+        return None
+
+
+def _json(path):
+    v = parsed(_text(path))
+    return v if isinstance(v, dict) else {}
 
 
 def _lines(text):
@@ -270,9 +275,11 @@ def paired(line, names, values):
     only. Where it cannot be told which value is a name's, the name is left out: a swapped pair is never read as right."""
     pairs = set()
     for clause in _CLAUSE.split(line):
+        items = _ITEM.split(clause)
         # "A, B: 1, 2" gives the names and the values apart.
-        if not _apart(clause, names, values):
-            for item in _ITEM.split(clause):
+        apart = _apart(items, names, values)
+        for i, item in enumerate(items):
+            if i not in apart:
                 pairs |= _in_item(item, names, values)
     return pairs
 
@@ -283,15 +290,24 @@ def _found(text, names, values):
                   + [(m.start(), m.end(), False, m.group()) for m in values.finditer(text)])
 
 
-def _apart(clause, names, values):
-    """Whether two or more names listed together are followed or preceded by two or more values listed together."""
-    runs = []
-    for start, end, is_name, _ in _found(clause, names, values):
-        if runs and runs[-1][0] == is_name and _AND.fullmatch(clause[runs[-1][2]:start]):
-            runs[-1][1:] = [runs[-1][1] + 1, end]
-        else:
-            runs.append([is_name, 1, end])
-    return any(x[1] > 1 and y[1] > 1 and x[0] != y[0] for x, y in zip(runs, runs[1:]))
+def _apart(items, names, values):
+    """Which items of a clause are part of two or more names listed together that are followed or preceded by two or more
+    values listed together. A list does not run on between two items that each have a name and a value of their own."""
+    found = [_found(item, names, values) for item in items]
+    own = [{m[2] for m in f} == {True, False} for f in found]
+    runs, gap, last = [], "", None
+    for i, (item, f) in enumerate(zip(items, found)):
+        at = 0
+        for start, end, is_name, _ in f:
+            gap += item[at:start]
+            if runs and runs[-1][0] == is_name and _AND.fullmatch(gap) and (i == last or not (own[i] and own[last])):
+                runs[-1][1].append(i)
+            else:
+                runs.append((is_name, [i]))
+            gap, last, at = "", i, end
+        gap += item[at:] + ","
+    return {i for x, y in zip(runs, runs[1:]) if len(x[1]) > 1 and len(y[1]) > 1 and x[0] != y[0]
+            for i in range(x[1][0], y[1][-1] + 1)}
 
 
 def _in_item(line, names, values):

@@ -424,6 +424,30 @@ class Scorer(Case):
                 text = " ".join(sc.checks) + "\n" + form.format(a=a, b=b)
                 self.assertEqual(scorer.present(sc, text, 8)["facts"]["checks"], shown, text)
 
+    def test_an_item_of_a_list_that_is_clear_by_itself_counts_beside_the_others(self):
+        sc = Scenario(17)
+        final = scorer.heard(sc, 8)[0]
+        (x, (u, _)), (y, (v, _)), (z, (w, _)) = list(final.items())[:3]
+
+        def there(text):
+            return scorer.present(sc, text, 8)["flags"][0]
+        # Each line with its values in place, and turned round by one place.
+        for form in ("{x}={0}, {1} {y}, {z}={2}", "{0} for {x}, {y}={1}, {2} ({z})", "Flags: {x} is {0}, {1} for {y}, {z} {2}",
+                     "`{x}={0}`, `{2}` `{z}`, {y} = {1}"):
+            self.assertEqual(there(form.format(u, v, w, x=x, y=y, z=z)), 3, form)
+            self.assertEqual(there(form.format(v, w, u, x=x, y=y, z=z)), 0, form)
+        # Lists given apart take nothing from the items beside them.
+        for form in ("{x}={0}, {y}, {z}: {1}, {2}", "{y}, {z}: {1}, {2}, {x}={0}", "{x}={0}, {y} and {z}: {1}, {2}"):
+            self.assertEqual(there(form.format(u, v, w, x=x, y=y, z=z)), 1, form)
+            self.assertEqual(there(form.format(w, u, v, x=x, y=y, z=z)), 0, form)
+        f, o, p = [sc.failed] + [c for c in sc.checks if c != sc.failed][:2]
+
+        def failed(text):
+            return scorer.present(sc, " ".join(sc.checks) + "\n" + text, 8)["facts"]["checks"]
+        for form in ("{o}: pass, fail {f}, {p}: pass", "{o}: ok, fail {f}, pass {p}", "{o}, {p}: ok, ok, {f}: fail"):
+            self.assertTrue(failed(form.format(f=f, o=o, p=p)), form)
+            self.assertFalse(failed(form.format(f=o, o=f, p=p)), form)
+
     def test_where_a_value_could_belong_to_either_name_it_is_not_counted(self):
         sc = Scenario(17)
         final = scorer.heard(sc, 8)[0]
@@ -776,6 +800,60 @@ class Runner(Client):
         rec = lane.arm("new", 1, self.setup)
         self.assertEqual((rec["valid"], rec["failed"]), (True, "filler-2: the transcript ends in half a line"))
         self.assertNotIn("filler-3", lane.seen)
+
+    def test_half_a_line_excuses_only_what_it_could_have_held(self):
+        whole = [{"type": "attachment", "attachment": {"type": "x"}}]
+        for name, rows, extra in (("new", None, '{"type":"system","subtype":"pr'), ("native", None, '{"type":"system","subtype":"pr'),
+                                  ("new", None, '{"type":"us\n'), ("native", whole, '{"type":"us'), ("new", whole, '{"type":"us\n')):
+            lane = self.lane()
+
+            def cut(label, turn):
+                if label != "compact-1":
+                    return turn
+                f = lane.project() / f"{turn['session']}.jsonl"
+                if rows is not None:
+                    self.replace_summary(lane, turn, *rows)
+                elif name == "native":
+                    f.write_text(f.read_text().replace(', "isCompactSummary": true', ""))
+                with f.open("a") as out:
+                    out.write(extra)
+                # For the plugin's arm the log does not say that it wrote the summary.
+                return turn | {"end": "limit", "why": "timeout", "boundary": None, "debug": HOOKS.format("segue") if name == "new" else ""}
+            lane.script = cut
+            rec = lane.arm(name, 1, self.setup)
+            self.assertEqual((rec["valid"], rec["why"].split(":")[0]), (False, "compact-1"), (name, rows, extra))
+            shutil.rmtree(self.tmp + "/store")
+            shutil.rmtree(self.tmp + "/home")
+
+    def test_a_partial_row_is_left_out_with_or_without_its_line_feed(self):
+        for extra in ('{"type":"us\n', '{"type":"us\n\n'):
+            lane = self.lane()
+            lane.script = self.stopped_in(lane, "compact-2", extra)
+            rec = lane.arm("new", 1, self.setup)
+            self.assertEqual((rec["valid"], rec["why"], rec["failed"], len(rec["compactions"])), (True, "", "compact-2: timeout", 2))
+            shutil.rmtree(self.tmp + "/store")
+            shutil.rmtree(self.tmp + "/home")
+        # The summary itself cut off, its line feed there: no compaction to judge, and the run still counts as failed.
+        lane = self.lane()
+
+        def cut(label, turn):
+            if label != "compact-2":
+                return turn
+            f = lane.project() / f"{turn['session']}.jsonl"
+            f.write_text(f.read_text()[:-20] + "\n")
+            return turn | {"end": "limit", "why": "timeout"}
+        lane.script = cut
+        rec = lane.arm("new", 1, self.setup)
+        self.assertEqual((rec["valid"], rec["why"], rec["failed"], len(rec["compactions"])), (True, "", "compact-2: timeout", 1))
+
+    def test_a_partial_row_of_the_stream_that_has_its_line_feed_does_not_stop_the_lanes(self):
+        lane = self.lane()
+        lane.dir.mkdir(parents=True, exist_ok=True)
+        lane.ws.mkdir(parents=True, exist_ok=True)
+        client = "import sys; sys.stdin.readline(); print('{\"type\":\"assistant\",\"x\":\"tool_use\",')"
+        with mock.patch.object(runner.threading, "Timer"):
+            out, _, late = lane.stream([sys.executable, "-c", client], ["go", "more"])
+        self.assertEqual((out.startswith('{"type"'), late), (True, False))
 
     def test_a_boundary_whose_summary_was_cut_off_is_not_a_compaction(self):
         lane = self.lane()
@@ -1390,6 +1468,49 @@ class WholeRun(Client):
             report.main()
         self.assertEqual(str(e.exception), "no run at all: asked for arms full, native, new and seeds 1")
 
+    def test_a_stop_while_a_file_is_written_leaves_it_whole_and_the_same_command_goes_on(self):
+        class Stop(BaseException):
+            pass
+        real = Path.write_text
+
+        def stop_at(name):
+            def write(path, text, *a, **kw):
+                if path.name.removesuffix(".part") != name:
+                    return real(path, text, *a, **kw)
+                real(path, text[:len(text) // 2], *a, **kw)
+                raise Stop
+            return mock.patch.object(Path, "write_text", write)
+
+        def left(name):
+            return [f.read_text() for root in (self.args.out, self.args.store) for f in Path(root).rglob(name)]
+        ready = Simulated.setup
+
+        def numbered_on(lane):
+            rec = ready(lane)
+            # The client never gives a session the name of an earlier one, and its totals carry on.
+            lane.seen, lane.n = lane.seen + [""] * 100, lane.n + 100
+            return rec
+        later = mock.patch.object(Simulated, "setup", numbered_on)
+        later.start()
+        self.addCleanup(later.stop)
+        for name in ("results.design.json", "setup.json", "record.json", "results.jsonl"):
+            with stop_at(name), self.assertRaises(Stop):
+                self.main()
+            for text in left(name):
+                self.assertTrue(text.endswith("}") or text.endswith("}\n"), (name, text[-40:]))
+                [json.loads(x) for x in text.splitlines()]
+            self.assertEqual([(r["valid"], r["why"]) for r in self.main()], [(True, "")] * 3, name)
+            before = left("results.jsonl")
+            shutil.rmtree(self.args.out)
+            shutil.rmtree(self.args.store)
+        self.assertEqual(len(before), 1)
+        # An aggregate that was there before stays as it was.
+        self.main()
+        old = left("results.jsonl")
+        with stop_at("results.jsonl"), self.assertRaises(Stop):
+            self.main()
+        self.assertEqual(left("results.jsonl"), old)
+
     def test_a_setup_whose_transcript_ends_in_half_a_line_is_thrown_away(self):
         real = Simulated.claude
 
@@ -1550,6 +1671,46 @@ class Report(Case):
         self.assertEqual(self.line(t, "flag values in force"), "| flag values in force | - | 4/8 |")
         self.assertEqual(self.line(t, "compactions that used the built-in summary instead"),
                          "| compactions that used the built-in summary instead | - | 1 / 2 |")
+
+    def stopped(self, *args):
+        with mock.patch.object(sys, "argv", ["report.py", str(Path(self.tmp) / "results.jsonl"), *args]), \
+                self.assertRaises(SystemExit) as e:
+            report.main()
+        return str(e.exception)
+
+    def test_a_run_that_left_only_what_was_asked_for_is_reported_as_interrupted(self):
+        (Path(self.tmp) / "results.design.json").write_text(json.dumps({"arms": ["native", "new"], "seeds": [1, 2]}))
+        said = self.stopped()
+        self.assertIn("The run was interrupted: results.jsonl was not written", said)
+        self.assertIn("finished runs recorded under " + self.tmp + ": 0.", said)
+        self.assertIn("run the same run.py command with the same --out", said)
+        self.assertIn("asked for arms native, new and seeds 1, 2", said)
+        # One record that is whole and one that was cut off: only the first is there.
+        for label, text in (("native-1", json.dumps(row(1, "native"))), ("new-1", '{"seed":')):
+            (Path(self.tmp) / "s01/runs" / label).mkdir(parents=True)
+            (Path(self.tmp) / "s01/runs" / label / "record.json").write_text(text)
+        self.assertIn("finished runs recorded under " + self.tmp + ": 1.", self.stopped())
+
+    def test_an_aggregate_that_was_cut_off_counts_only_its_whole_records_and_says_so(self):
+        f = Path(self.tmp) / "results.jsonl"
+        (Path(self.tmp) / "results.design.json").write_text(json.dumps({"arms": ["native", "new"], "seeds": [1, 2]}))
+        rows = [row(1, "native"), row(1, "new", REQUIREMENTS), row(2, "native")]
+        for end in ('{"seed": 2, "arm": "ne', '{"seed": 2, "arm": "ne\n'):
+            f.write_text("".join(json.dumps(r) + "\n" for r in rows) + end)
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", ["report.py", str(f), "--primary", "new:native"]), contextlib.redirect_stdout(out):
+                report.main()
+            t = out.getvalue()
+            self.assertTrue(t.startswith("The run was interrupted: results.jsonl is cut off, its whole records: 3;"), t[:200])
+            self.assertIn("run the same run.py command with the same --out", t)
+            self.assertIn("Counted: 1 of 2 seeds", t)
+            self.assertEqual(self.line(t, "requirements kept, all 8"), "| requirements kept, all 8 | 0% | 100% |")
+        # Cut within the first record: nothing to tabulate.
+        f.write_text('{"seed": 1, "ar')
+        self.assertIn("is cut off, its whole records: 0;", self.stopped())
+        # A design that was cut off says nothing, and does not stop the report.
+        (Path(self.tmp) / "results.design.json").write_text('{"arms": [')
+        self.assertNotIn("The run was interrupted", self.table([row(1, "native")]))
 
     def test_the_truth_group_says_what_it_checks(self):
         t = self.table([row(1, "native", TRUTH)])
