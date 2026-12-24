@@ -2008,6 +2008,25 @@ test("a clock that went back after an unrecorded card does not leave that card i
   assert.ok(said(w).includes(` ${later}. `), said(w));
 });
 
+test("a card without a record that was made after the clock went back is the one named", () => {
+  const w = world({ lines: [META, at(5, legacyEvent("first task"))] });
+  w.call("pre-compact", { trigger: "auto" });
+  // Taken back to an earlier turn, so the rollout is older than the first one; and the record cannot be written.
+  w.write([META, at(1, legacyEvent(LIMIT))]);
+  const env = noRecords(w);
+  w.call("pre-compact", { trigger: "auto" }, { NODE_OPTIONS: `${env.NODE_OPTIONS} --import=${pathToFileURL(hourBehind(w))}` });
+  assertNamedWithDoubt(w, cardWith(w, LIMIT), "the later compaction");
+});
+
+test("a compaction that got no card is said to be the last also where an earlier one has a card that no record names", () => {
+  const w = world();
+  compactSaying(w, LONG);
+  // The shorter rollout puts this card before the one that has a record, though it was made after it.
+  compactSaying(w, LIMIT, noRecords(w));
+  compactWithout(w);
+  assert.match(said(w), /^The last compaction got no handoff card\. /);
+});
+
 test("cards of another session and of an earlier version in the same folder are not taken for this session's", () => {
   const { w } = compact();
   const named = pointed(w);
