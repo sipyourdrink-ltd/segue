@@ -133,7 +133,8 @@ const AGAIN_TRIES = 10;
 const NAMING_TRIES = 200;
 // Unlike a wait for an answer, the pauses count against the ten seconds that the engine gives a hook of its own: they leave
 // room for the rest of the compaction.
-const NAMING_ASKS = 3;
+const NAMING_ASKS = 5;
+const BRIEF_ASKS = 4;
 const NAMING_PAUSE_MS = 2_000;
 const LEAVING_MS = 1_000;
 const CARD_TRIES = 600;
@@ -756,8 +757,9 @@ async function askedId($: Engine, at: Stay): Promise<string> {
 // Where the session can change without a word, the answer to a later question may be about another.
 // `isBrief`: not beyond the last question, where the host has refused every one.
 async function naming($: Engine, at: Stay, isBrief = false): Promise<string> {
-  for (let i = 0; isTold && i < NAMING_ASKS && !at.sid; i++) {
-    await Promise.race([at.named, askedId($, at).catch(() => $.clock.sleep(NAMING_PAUSE_MS))]);
+  for (let i = 1; isTold && i <= (isBrief ? BRIEF_ASKS : NAMING_ASKS) && !at.sid; i++) {
+    const pause = async () => { if (!isBrief || i < BRIEF_ASKS) await $.clock.sleep(NAMING_PAUSE_MS); };
+    await Promise.race([at.named, askedId($, at).catch(pause)]);
   }
   return isBrief && isTold && !at.sid ? "" : at.named;
 }

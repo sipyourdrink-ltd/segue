@@ -2536,6 +2536,52 @@ for (const [how, answer] of [["refuses to say", { deny: "not now" }], ["does not
   }, 30_000);
 }
 
+// A host that refuses the name for that long after a session ended.
+function refusesFor(ms: number, current: () => Seen) {
+  const it = { until: 0, hook: async () => (current().slept < it.until ? { deny: "not now" } : { value: current().sid }) };
+  const start = async ($: Engine) => {
+    const seen = current();
+    await ($ as Loose).session.end({ reason: "clear", sessionId: seen.sid });
+    seen.sid += "-next";
+    it.until = seen.slept + ms;
+  };
+  return Object.assign(it, { start });
+}
+for (const ms of [3000, 5000]) {
+  check(`a compaction has its card, though the host says only after ${ms / 1000} seconds which session it is`, async ($, on) => {
+    const id = refusesFor(ms, () => seen);
+    const seen: Seen = world(on, GOOD, { hooks: { "session.id": id.hook } });
+    const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+    await id.start($);
+    const start = seen.slept;
+    const r = await compact($, talk);
+    expect(seen.slept - start < 8000).toBe(true);
+    expect([seen.cards.length, seen.builtIn, times(logOf(r), TASK)]).toEqual([1, 0, 1]);
+  }, 30_000);
+}
+
+check("a message that the engine refused to record gets into the record, though the host names the session only after seven seconds", async ($, on) => {
+  const id = refusesFor(7000, () => seen);
+  let isRefusing = false;
+  const seen: Seen = world(on, GOOD, { hooks: { "session.id": id.hook, "state.set": async (_$: unknown, e: Loose) =>
+    (isRefusing ? { deny: "not now" } : seen.plain["state.set"]!(_$, e)) } });
+  await talked($, seen, [user(TASK), agent(ON_IT)]);
+  await id.start($);
+  seen.log = { ...seen.log, own: [] };
+  isRefusing = true;
+  await submit($, GEORGIAN, "composer", { turnId: "t1" });
+  isRefusing = false;
+  await until(() => persons(seen).length);
+  expect(persons(seen)).toEqual([GEORGIAN]);
+}, 30_000);
+
+// Where it gives none, tests ask for less: that has to be the old harness, and not a call that no longer works.
+check("a harness that is not an old one gives the rows of the transcript", async ($, on) => {
+  const seen = world(on);
+  await submit($, TASK);
+  if (knowsOptions($)) expect(seen.hasRows).toBe(true);
+});
+
 // The session changes while the compaction is still asking which one it is for.
 for (const reason of ["resume", "clear"] as const) {
   for (const [how, as, isSilent] of [["is late to say", "name", false], ["refuses to say", "refusal", false], ["does not say", "none", false],
