@@ -54,6 +54,9 @@ export type SegueNotice = { id: string; text: string };
 /** A call that started a subagent, a Workflow or a background command: as much of it as names the work and says how it began. */
 export type SegueLaunch = { tool: string; tool_use_id: string; agentId?: string; input: Record<string, unknown>; text: string };
 
+/** A call of which the record has only the tool and the id it was answered with, for want of room. */
+export type SegueUnlisted = { tool: string; id: string };
+
 /** The record of a session, kept by the engine with the conversation (`$.state`, `lasts: "transcript"`). */
 export type SegueLog = {
   /** The person's messages in the order they were said. */
@@ -65,6 +68,10 @@ export type SegueLog = {
   others: string[];
   /** Task notifications. One that reached a running turn is not in the transcript a compaction hook gets. */
   notices: SegueNotice[];
+  /** The tasks that older notices closed, of which `notices` has no more, until a compaction has used them. */
+  ended: string[];
+  /** Of those that can still run, the ones that `running` has no room for. */
+  unlisted: SegueUnlisted[];
   /** How many compactions have put the record together. */
   round: number;
   /** How many of the person's messages no longer fit here, and how many of those are in no card either. */

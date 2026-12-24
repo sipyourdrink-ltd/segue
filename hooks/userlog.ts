@@ -9,9 +9,9 @@
 // rows also have the order in which things were said; a message that never got one stands behind the row that was the
 // last when it was sent.
 
-import type { SegueEntry as Entry, SegueLaunch as Launch, SegueLog as Log, SegueNotice as Notice } from "../types/index.d.ts";
+import type { SegueEntry as Entry, SegueLaunch as Launch, SegueLog as Log, SegueNotice as Notice, SegueUnlisted as Unlisted } from "../types/index.d.ts";
 
-export type { Entry, Launch, Log, Notice };
+export type { Entry, Launch, Log, Notice, Unlisted };
 
 type Message = {
   role: string;
@@ -32,7 +32,7 @@ type Reading = { sum: string; text: string; rest: string };
 type Item = { at: number; id: string; readings: Reading[]; text: string; to: string; isDialog?: true; isKnown?: boolean; isTaken?: true };
 
 export const emptyLog = (): Log =>
-  ({ own: [], others: [], notices: [], round: 0, gone: 0, lost: 0, files: [], card: "", log: "", tracker: [], applied: [], running: [] });
+  ({ own: [], others: [], notices: [], ended: [], unlisted: [], round: 0, gone: 0, lost: 0, files: [], card: "", log: "", tracker: [], applied: [], running: [] });
 
 const isText = (v: unknown): v is string => typeof v === "string";
 const isEntry = (e: Entry | undefined): boolean =>
@@ -50,6 +50,8 @@ export function restored(value: unknown): Log {
     own: list(v.own, isEntry),
     others: list(v.others, isText),
     notices: list(v.notices, n => Boolean(n && isText(n.id) && isText(n.text))),
+    ended: list(v.ended, isText),
+    unlisted: list(v.unlisted, u => Boolean(u && isText(u.tool) && isText(u.id))),
     round: count(v.round),
     gone: count(v.gone),
     lost: Math.min(count(v.lost), count(v.gone)),
@@ -77,6 +79,8 @@ const NOTICE_CHARS = 200;
 const NOTICES_WHOLE = 20;
 const OLD_NOTICE_CHARS = 40;
 const NOTICES_KEPT = 120;
+// Of the older notices, until a compaction has used them: which tasks they closed.
+const ENDED_KEPT = 1000;
 const TASK_CHARS = 200;
 const TASKS_KEPT = 60;
 // Somebody else's rows are kept by name, to tell them from the person's. With more of them than this, a row that the
@@ -262,6 +266,18 @@ export const wordsOf = (origin: Origin, raw: string): string => (TYPED.includes(
 /** The name of a row of the transcript: enough of its id to tell it from any other of the conversation. */
 export const rowId = (uuid: string | undefined): string => (uuid || "").slice(0, 13);
 
+/**
+ * What the record has of somebody else's message is a name: `row~text`, its row and what it reads, for a compaction that
+ * the record does not know of gives the row another name; `3=text`, its place behind the log; or `=text`, where the host
+ * names no rows. One with a "+" before it was still to come as the last compaction ran.
+ */
+export const otherOf = (row: Row): string => `${row.id}~${idOf(row.text)}`;
+export function otherIn(name: string): { row: string; place: number | undefined; sum: string; isAwaited: boolean } {
+  const [head = "", sum = ""] = name.replace(/^\+/, "").split(/[~=]/);
+  const isPlace = name.includes("=");
+  return { row: isPlace ? "" : head, place: isPlace && head ? Number(head) : undefined, sum, isAwaited: name.startsWith("+") };
+}
+
 // The ways to read a message in the user's role, the person's part of it last.
 function readings(raw: string): Reading[] {
   const { words, host } = split(raw);
@@ -351,8 +367,11 @@ const outcomeOf = (text: string): string => endOf(text.slice(text.lastIndexOf('"
 /** The record with more task notifications. */
 export const withNotices = (notices: readonly Notice[]): Change => log => {
   const added = notices.filter(n => !log.notices.some(m => m.id === n.id && n.text.endsWith(m.text)));
-  const all = [...log.notices, ...added].slice(-NOTICES_KEPT);
-  return added.length ? { ...log, notices: all.map((n, i) => (i < all.length - NOTICES_WHOLE ? { ...n, text: outcomeOf(n.text) } : n)) } : log;
+  const every = [...log.notices, ...added];
+  const all = every.slice(-NOTICES_KEPT);
+  if (!added.length) return log;
+  const ended = [...new Set([...log.ended, ...every.slice(0, -NOTICES_KEPT).map(n => n.id)])].slice(-ENDED_KEPT);
+  return { ...log, ended, notices: all.map((n, i) => (i < all.length - NOTICES_WHOLE ? { ...n, text: outcomeOf(n.text) } : n)) };
 };
 
 // Whether the transcript has had the message since the last compaction. It is gone from there only by a rewind.
@@ -360,6 +379,10 @@ const isInTranscript = (e: Entry): boolean => Boolean(e.isShown) || e.below !== 
 
 // Whether the transcript has its text, as it was typed.
 const isTextThere = (e: Entry): boolean => isInTranscript(e) && e.given === undefined;
+
+// Whether a later compaction gets the person's words from there when the record has no more than the name, or not even that:
+// a message that begins like a text of the host is not told to be theirs without the record.
+const isGivenBack = (e: Entry): boolean => isTextThere(e) && Boolean(e.isGone || clean(e.text));
 
 const size = (v: unknown): number => JSON.stringify(v).length;
 
@@ -376,7 +399,7 @@ export function packed(log: Log): Log {
   let used = size(all);
   if (used <= room) return { ...log, own: all };
   const own = all.map(e => {
-    if (used <= room || !isTextThere(e) || e.isGone) return e;
+    if (used <= room || !isGivenBack(e) || e.isGone) return e;
     const { tail: _tail, size: _size, card: _card, isMasked: _isMasked, ...rest } = e;
     const name: Entry = { ...rest, text: "", isGone: true };
     const saved = size(e) - size(name);
@@ -387,14 +410,15 @@ export function packed(log: Log): Log {
   if (used <= room) return { ...log, own };
   // What is left of those is a name, or a text no longer than one. They can be too many for the room beside the others:
   // the oldest go, but not the first. A row without a name is the person's all the same, with a note that nobody vouched
-  // for it.
-  const isNamed = (e: Entry) => Boolean(e.isGone) || isTextThere(e);
+  // for it. The few that stand behind the last log go last: only by them is it known where what was typed between them
+  // belongs.
+  const isNamed = (e: Entry) => Boolean(e.isGone) || isGivenBack(e);
   const texts = own.filter(e => !isNamed(e));
   const most = Math.max(room / 2, room - size(texts));
   const spare = new Set<Entry>();
   let taken = 2 + (own[0] && isNamed(own[0]) ? size(own[0]) + 1 : 0);
-  for (const e of own.slice(1).reverse()) {
-    if (!isNamed(e)) continue;
+  const names = own.slice(1).filter(isNamed).reverse();
+  for (const e of [...names.filter(m => m.below !== undefined), ...names.filter(m => m.below === undefined)]) {
     if (spare.size || taken + size(e) + 1 > most) spare.add(e);
     else taken += size(e) + 1;
   }
@@ -417,7 +441,7 @@ export function packed(log: Log): Log {
  */
 export function unfiled(log: Log, kept: Log): Entry[] {
   const now = new Map(kept.own.map(e => [e.id, e]));
-  const open = log.own.filter(e => e.isUnsaved && !e.isFiled && !isTextThere(e));
+  const open = log.own.filter(e => e.isUnsaved && !e.isFiled && !isGivenBack(e));
   return open.some(e => e.tail === undefined && (now.get(e.id)?.tail !== undefined || !now.has(e.id))) ? open : [];
 }
 
@@ -486,7 +510,8 @@ function logIn(log: Log, messages: readonly Message[]): { at: number; base: numb
   const isOwn = at >= 0;
   if (!isOwn) {
     // What the record knows to be the person's or somebody else's is no log, whatever it reads like, and none stands behind it.
-    const known = new Set([...log.own.filter(e => e.isShown).map(e => e.id), ...log.others.map(name => name.replace(/^(?:\+|\d+(?==))/, ""))]);
+    const others = log.others.map(otherIn).flatMap(o => [o.row, `=${o.sum}`]);
+    const known = new Set([...log.own.filter(e => e.isShown).map(e => e.id), ...others].filter(Boolean));
     const isKnown = (m: Message) => known.has(rowId(m.handle)) || known.has(`=${idOf(m.text || "")}`);
     const end = messages.findIndex(m => m.role !== "user" || isKnown(m) || isLog(m));
     at = end > 0 && isLog(messages[end]!) && !isKnown(messages[end]!) ? end : -1;
@@ -528,7 +553,7 @@ function itemsIn(messages: readonly Message[], base: number): Item[] {
  * with a note that nobody vouched for it. `whole` are the texts that this process has whole, by id. `isAtRest` is a
  * compaction between two turns: every message that has a row is there then.
  */
-export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMap<string, string> = new Map(), isAtRest = false): Joined {
+export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMap<string, string> = new Map(), isAtRest = false): Gathered {
   const { at: logAt, base, isOwn } = logIn(log, messages);
   const items = itemsIn(messages, base);
   const byId = new Map(items.filter(i => i.id).map(i => [i.id, i]));
@@ -558,24 +583,24 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
   // is not found in a scheduled one. One that is not there yet, for it came as the compaction began, is waited for once.
   const foreign: string[] = [];
   const awaited: string[] = [];
-  for (const known of log.others) {
-    const name = known.replace(/^\+/, "");
-    const at = name.indexOf("=");
-    const sum = name.slice(at + 1);
-    const item = at < 0 ? byId.get(name) : at > 0 && !isOther ? itemAt(Number(name.slice(0, at)), sum) : undefined;
-    if (at < 0 && !item && name === known) awaited.push(`+${name}`);
-    if (at < 0 || item) hide(item);
+  for (const name of log.others) {
+    const { row, place, sum, isAwaited } = otherIn(name);
+    const item = row ? byId.get(row) : isOther ? undefined : itemAt(place, sum);
+    if (item) hide(item);
     else foreign.push(sum);
+    if (row && !item && !isAwaited) awaited.push(`+${name}`);
   }
-  const free = new Map<string, Item[]>();
-  for (const item of items) {
-    if (item.isTaken) continue;
-    for (const sum of new Set(item.readings.map(r => r.sum))) {
-      const list = free.get(sum);
-      if (list) list.push(item);
-      else free.set(sum, [item]);
+  // Messages by what they read, those that read alike in their order.
+  const byText = (list: readonly Item[]) => {
+    const out = new Map<string, Item[]>();
+    for (const item of list) for (const sum of new Set(item.readings.map(r => r.sum))) {
+      const same = out.get(sum);
+      if (same) same.push(item);
+      else out.set(sum, [item]);
     }
-  }
+    return out;
+  };
+  const free = byText(items.filter(i => !i.isTaken));
   const named = (sum: string) => {
     const list = free.get(sum) || [];
     while (list[0]?.isTaken) list.shift();
@@ -621,11 +646,13 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
       isInTranscript(e) || (e.after && isBefore(e.after)) || e.isUnplaced);
     // A line that leaves its message to the conversation says which one there it is, but for one that was still to come.
     // Where that is another one now, and several read alike, nobody can say which of them is the person's.
+    const open = byText(behind());
     for (const l of lines) {
       if (l.item || !l.isBelow) continue;
-      const same = behind().filter(i => reads(i, l.e!));
+      const same = open.get(l.e!.given || l.e!.sum) || [];
+      while (same.length && there.has(same[0])) same.shift();
       l.item = same[0];
-      l.isDoubtful = same.length > 1;
+      l.isDoubtful = same.some((item, k) => k > 0 && !there.has(item));
       there.add(l.item);
     }
     // What came while the log was written the record has all of, or nothing: such a message has the name that the record
@@ -636,7 +663,7 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
     // Those of a place are never apart, and all else is less than one of them; what only may be the same is less than any.
     const pairs = aligned(log.own, [...lines, ...behind().map(item => ({ item }))], (e, { e: line, item, isLate, isLeft }) => {
       const at = found.get(e);
-      if (at || (item && owners.has(item))) return at === item ? 1e6 : 0;
+      if (at || (item && owners.has(item))) return at === item ? SURE : 0;
       if (isLeft) return isOlder && !isSince(e) ? 1e-3 : 0;
       const isSame = !line ? (isInTranscript(e) || e.isUnplaced) && reads(item!, e)
         : line.sum === e.sum && (isLate ? isWitness || !isSince(e) : isOlder && !isSince(e));
@@ -731,6 +758,7 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
 
   // A short reply answers the agent's last words before it, unless the person has said something in between: "yes" is no
   // answer any more to what "no, never" was the answer to. `said` has those words by place, `spoke` is where the person last did.
+  // What the person said before an earlier compaction can have no place: its log says which words were answered by then.
   const said: number[] = [];
   messages.forEach((m, at) => said.push(at >= base && m.role === "assistant" && m.text?.trim() ? at : said[at - 1] ?? -1));
   let spoke = -1;
@@ -741,7 +769,7 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
     const { to, ...rest } = e;
     if (words <= spoke) return rest;
     const text = body(e);
-    return to || !text || !isShortReply(text) ? e : { ...rest, to: endSaid(messages[words]) };
+    return to || !text || !isShortReply(text) || isSpent(messages, words) ? e : { ...rest, to: endSaid(messages[words]) };
   };
 
   const out: Joined = { own: [], gone, lost: log.lost, speakers: new Map(), places: new Map(), unseen: [], hosts, awaited };
@@ -793,14 +821,39 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
     spoke = Math.max(spoke, at);
   }
   putUnknown(Infinity);
-  return out;
+  const words = said[messages.length - 1] ?? -1;
+  return {
+    ...out, last: words < 0 ? "" : idOf(messages[words]!.text!), isAnswered: words >= 0 && (words <= spoke || isSpent(messages, words)),
+  };
 }
+
+// What a log says of the agent's last words where they are not open any more when its compaction lands.
+const spentMark = (sum: string) =>
+  ` What the agent said last before this compaction is not open any more: a short reply sent from here on is no answer to it (id ${sum}).`;
+
+export const isLog = (m: Message): boolean => m.role === "user" && (m.text || "").trimStart().startsWith(LOG_PREFIX);
+
+/**
+ * Whether the agent's words at `at` are ones that a log in the conversation says were not open any more: the first with that
+ * text in the conversation, which begins at that log. Said again later, they are a new question.
+ */
+export function isSpent(messages: readonly Message[], at: number): boolean {
+  const sum = idOf(messages[at]?.text || "");
+  const log = messages.findIndex(m => isLog(m) && m.text!.trimStart().split("\n", 1)[0]!.includes(spentMark(sum)));
+  return log >= 0 && messages.findIndex(m => m.role === "assistant" && idOf(m.text || "") === sum) === at;
+}
+
+/** The joined record, with the agent's last words by their hash and whether they are answered already. */
+export type Gathered = Joined & { last: string; isAnswered: boolean };
 
 /** The entry without what says where it is: after a compaction the rows of the transcript have other names. */
 export function placeless(e: Entry): Entry {
   const { isShown: _isShown, below: _below, after: _after, isUnplaced: _isUnplaced, isFiled: _isFiled, ...rest } = e;
   return rest;
 }
+
+/** The entry of a message that came into the record behind a compaction, though its row was there before: that has another name now, or is gone. */
+export const rowless = (e: Entry): Entry => ({ ...placeless(e), ...(e.isShown || e.isUnplaced ? { isUnplaced: true as const } : {}) });
 
 // The entry without what says that its text is not the whole of the message.
 function uncut(e: Entry): Entry {
@@ -820,12 +873,15 @@ type Line = { e?: Entry; item: Item | undefined; isBelow?: true; isLate?: true; 
 // Two accounts of the same messages side by side, each in its own order: those are put together that are the most alike as
 // a whole, `likeness` of two being 0 where they cannot be the same. What only the log has goes before what only the record
 // has: the log is from before what was said since.
+const SURE = 1e6;
 function aligned(own: readonly Entry[], lines: readonly Line[], likeness: (e: Entry, l: Line) => number): [Entry | undefined, Line | undefined][] {
-  const width = lines.length;
+  // Those at the end that are known to be the same need no search, which takes the product of the two lengths.
+  let [length, width] = [own.length, lines.length];
+  while (length && width && likeness(own[length - 1]!, lines[width - 1]!) === SURE) [length, width] = [length - 1, width - 1];
   // For what is left of both from each two on, which goes first: the message of the record, the line, or both as one.
-  const first = new Uint8Array(own.length * width);
+  const first = new Uint8Array(length * width);
   let after = new Float64Array(width + 1);
-  for (let i = own.length - 1; i >= 0; i--) {
+  for (let i = length - 1; i >= 0; i--) {
     const best = new Float64Array(width + 1);
     for (let j = width - 1; j >= 0; j--) {
       const both = likeness(own[i]!, lines[j]!) + after[j + 1]!;
@@ -835,11 +891,11 @@ function aligned(own: readonly Entry[], lines: readonly Line[], likeness: (e: En
     after = best;
   }
   const out: [Entry | undefined, Line | undefined][] = [];
-  for (let i = 0, j = 0; i < own.length || j < width;) {
-    const which = i === own.length ? 1 : j === width ? 0 : first[i * width + j];
+  for (let i = 0, j = 0; i < length || j < width;) {
+    const which = i === length ? 1 : j === width ? 0 : first[i * width + j];
     out.push([which === 1 ? undefined : own[i++], which ? lines[j++] : undefined]);
   }
-  return out;
+  return [...out, ...own.slice(length).map((e, k): [Entry, Line | undefined] => [e, lines[width + k]])];
 }
 
 /** What a compaction leaves for the record. */
@@ -860,6 +916,7 @@ export type Outcome = {
   tracker: Log["tracker"];
   applied: readonly string[];
   running: readonly Launch[];
+  unlisted?: Log["unlisted"];
 };
 
 /** What a record has since an earlier one: the messages that came in meanwhile, but for those that `own` has already. */
@@ -876,12 +933,20 @@ export function confirmed(own: readonly Entry[], now: Log): Entry[] {
 
 /**
  * A record that the engine gives, with what this process has and the engine did not take: `heard`, the messages, rows and
- * notices since, and `over`, the record before and after the compactions since, if it is the one that they began with.
+ * notices since, with what a compaction left that had no record, and `over`, the record before and after the compactions
+ * since, if it is the one that they began with.
  */
 export function caughtUp(now: Log, heard: Log, over?: { before: Log; after: Log }): Log {
   const isSame = over && now.round === over.before.round;
   const base = isSame ? { ...over.after, own: [...over.after.own, ...since(now, over.before, over.after.own)] } : now;
-  return { ...withNotices(heard.notices)(withOthers(heard.others)(base)), own: [...confirmed(base.own, heard), ...since(heard, base)] };
+  const told = withNotices(heard.notices)(withOthers(heard.others)(base));
+  const { tracker, applied } = heard.tracker.length ? heard : told;
+  return {
+    ...told, ended: [...new Set([...told.ended, ...heard.ended])], own: [...confirmed(base.own, heard), ...since(heard, base)],
+    tracker, applied, card: heard.card || told.card,
+    running: [...new Map([...told.running, ...heard.running].map(u => [u.tool_use_id, u])).values()],
+    unlisted: [...new Map([...told.unlisted, ...heard.unlisted].map(u => [u.id, u])).values()],
+  };
 }
 
 /**
@@ -901,9 +966,11 @@ export function carry(now: Log, before: Log, o: Outcome, log: string): Log {
   });
   return {
     // One typed into the running turn meanwhile never gets a row: no row is looked for by its text.
-    own: [...own, ...since(now, before, o.own).map(e => ({ ...placeless(e), ...(e.isShown || e.isUnplaced ? { isUnplaced: true as const } : {}) }))],
+    own: [...own, ...since(now, before, o.own).map(rowless)],
     others: [...o.others, ...now.others.filter(n => !before.others.includes(n))].slice(0, OTHERS_KEPT),
     notices: now.notices,
+    // This compaction has used those that the record had when it began.
+    ended: now.ended.filter(id => !before.ended.includes(id)),
     round: now.round + 1,
     gone: o.gone,
     lost: o.lost,
@@ -913,6 +980,7 @@ export function carry(now: Log, before: Log, o: Outcome, log: string): Log {
     tracker: o.tracker.slice(0, TASKS_KEPT).map(t => ({ ...t, text: startOf(t.text, TASK_CHARS) })),
     applied: [...o.applied],
     running: [...o.running],
+    unlisted: [...o.unlisted || []],
   };
 }
 
@@ -927,6 +995,7 @@ export function undone(now: Log, before: Log, after: Log): Log {
     own: [...confirmed(before.own, now), ...since(now, after, before.own)],
     others: [...before.others, ...now.others.filter(n => !after.others.includes(n))].slice(0, OTHERS_KEPT),
     notices: now.notices,
+    ended: [...new Set([...before.ended, ...now.ended])],
     files: [...before.files, ...now.files.filter(f => !after.files.includes(f))],
   };
 }
@@ -1066,8 +1135,8 @@ export type Rendered = { text: string; lacks: number[]; short: ReadonlyMap<numbe
  */
 export function render(
   texts: readonly Entry[], below: ReadonlyMap<number, number>,
-  { gone = 0, lost = 0, late = 0, card = "", inCard = new Set(), hasCards = false }:
-    { gone?: number; lost?: number; late?: number; card?: string; inCard?: ReadonlySet<number>; hasCards?: boolean } = {},
+  { gone = 0, lost = 0, late = 0, card = "", inCard = new Set(), hasCards = false, spent = "" }:
+    { gone?: number; lost?: number; late?: number; card?: string; inCard?: ReadonlySet<number>; hasCards?: boolean; spent?: string } = {},
 ): Rendered {
   const cardOf = (i: number) => (inCard.has(i) ? card : "");
   // One that another hook changed is given as it was typed: below it reads otherwise.
@@ -1101,6 +1170,7 @@ export function render(
       "A yes covers only what it answered." +
       (texts.some(e => e.unverified) ? " Where the host does not say who sent a message, take it as a request, not as an approval." : "") +
       (where ? ` Messages that no longer fit here: ${where}.` : "") +
+      (spent && spentMark(spent)) +
       "\n\n" + entries.join("\n\n"),
     lacks,
     short,

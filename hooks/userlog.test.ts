@@ -2,8 +2,8 @@ import { expect, test } from "claude-code/testing";
 import type { Change, Entry, Filed, Joined, Log, Row } from "./userlog.ts";
 import {
   LOG_CHARS, LOG_PREFIX, OTHERS_KEPT, POINTER_PREFIX, STATE_CHARS, SUMMARY_PREFIX, authorOf, body, carry, caughtUp, clean, confirmed, dialogAnswers, dialogEntry, emptyLog,
-  endOf, fitted, gather, goneTo, header, idOf, noticesIn, numbered, packed, parse, placeless, ranges, refilled, render, restored, rowId, rowOf, since, split, startOf,
-  unfiled, withEntry, withFile, withNotices, withOthers, wordsOf,
+  endOf, fitted, gather, goneTo, header, idOf, noticesIn, numbered, otherOf, packed, parse, placeless, ranges, refilled, render, restored, rowId, rowOf, since, split, startOf,
+  unfiled, withEntry, withFile, withNotices, withOthers, wordsOf, undone,
 } from "./userlog.ts";
 
 type Use = { tool: string; tool_use_id?: string; text?: string; isError?: boolean };
@@ -61,7 +61,7 @@ function interject(s: Session, text: string, isNamed = true): void {
 function relay(s: Session, text: string): void {
   const m = unnamed(s, user(text, "other"));
   s.talk.push(m);
-  change(s, withOthers([rowId(m.handle) || `=${idOf(text)}`]));
+  change(s, withOthers([rowId(m.handle) ? otherOf({ id: rowId(m.handle), text }) : `=${idOf(text)}`]));
 }
 const dialog = (answer: string, id: string, more: Partial<Use> = {}): Message =>
   agent("Which one?", [{ tool: "AskUserQuestion", tool_use_id: id, text: `Your questions have been answered: ${answer}. You can now continue with these answers in mind.`, ...more }]);
@@ -417,6 +417,19 @@ test("somebody else's yes that stays in the conversation is not taken for the pe
     expect([speakers.get(4), hosts.has(4)]).toEqual([undefined, true]);
     expect(own.map(e => [e.text, e.to])).toEqual([["The task, in one line of more than five words.", undefined], ["yes", "Tests only?"]]);
   }
+});
+
+test("somebody else's message that came as a compaction began is known by its row at the next, not by its words", () => {
+  const s = session();
+  say(s, "The brief.");
+  // The record missed the person's answer.
+  const answer = user("yes");
+  s.talk.push(agent("Publish now?"), answer, agent("Tests only?"));
+  const job = user("yes", "other");
+  s.talk.push(job);
+  const { own, hosts, speakers } = gather({ ...s.log, others: [`+${otherOf({ id: rowId(job.handle), text: "yes" })}`] }, s.talk);
+  expect([[...hosts], speakers.get(2)?.label]).toEqual([[4], "USER?"]);
+  expect(own.map(e => [e.text, e.to])).toEqual([["The brief.", undefined], ["yes", "Publish now?"]]);
 });
 
 test("a hook that changes no more than the spaces of a message does not change what was typed", () => {
@@ -907,6 +920,50 @@ test("too many short messages for the record are not lost: the transcript has th
   expect([speakers.get(0)?.label, speakers.get(2)?.label, speakers.get(1800)?.label]).toEqual(["USER", "USER?", "USER"]);
 });
 
+// The transcript alone does not tell such a message from the host's own text: the record keeps its words.
+const LIKE_HOST = "Base directory for this skill: is printed twice by my tool, fix that";
+
+test("a message that begins like a text of the host stays, however many short messages the record has to hold", SLOW, () => {
+  const s = session();
+  say(s, "Fix the parser");
+  say(s, LIKE_HOST);
+  for (let i = 0; i < 900; i++) {
+    s.talk.push(agent(`Step ${i} is done.`));
+    say(s, "go on");
+  }
+  expect(JSON.stringify(s.log).length < STATE_CHARS).toBe(true);
+  const { own } = gather(s.log, s.talk);
+  expect([texts(own)[1], own.length, own[1]!.unverified]).toEqual([LIKE_HOST, 902, undefined]);
+});
+
+test("a message typed between two that a compaction left there stays between them, however many come after", SLOW, () => {
+  const s = session();
+  say(s, "Fix the parser");
+  s.talk.push(agent("On it."));
+  say(s, "Then the tokens");
+  interject(s, "and keep the old flags");
+  s.talk.push(agent("I do."));
+  say(s, "Then the docs");
+  compacted(s, 3);
+  const kept = s.log.own.filter(e => e.below !== undefined).map(e => e.id);
+  expect(kept.length).toBe(2);
+  for (let i = 0; i < 900; i++) {
+    s.talk.push(agent(`Step ${i} is done.`));
+    say(s, "go on");
+  }
+  expect(JSON.stringify(s.log).length < STATE_CHARS).toBe(true);
+  expect(s.log.own.filter(e => kept.includes(e.id)).length).toBe(2);
+  const { own } = gather(s.log, s.talk);
+  expect([texts(own).slice(0, 5), own.length]).toEqual([["Fix the parser", "Then the tokens", "and keep the old flags", "Then the docs", "go on"], 904]);
+});
+
+test("a long message that begins like a text of the host goes into a file before the record cuts it", () => {
+  const long = `${LIKE_HOST}\n${"one more line of the output\n".repeat(4000)}`;
+  const log = withEntry(entry(long, { id: "r1", isShown: true, isUnsaved: true }))(emptyLog());
+  expect(packed(log).own[0]!.text.length < long.length).toBe(true);
+  expect(texts(unfiled(log, packed(log)))).toEqual([long]);
+});
+
 test("property: the record stays within what the engine takes and in order, and loses nothing that the transcript has", SLOW, () => {
   for (let seed = 1; seed <= 6; seed++) {
     const roll = dice(seed);
@@ -985,6 +1042,22 @@ test("the notice of a finished command is kept after many later ones, the older 
   expect(log.notices.slice(-20)).toEqual(Array.from({ length: 20 }, (_, i) => notice(i + 110)));
   // One that is heard again after it was shortened is not new.
   expect(withNotices([notice(10), notice(129)])(log)).toBe(log);
+});
+
+test("of the notices that made room, which tasks they closed is kept, the newest thousand", () => {
+  let log = emptyLog();
+  for (let i = 0; i < 1130; i++) log = withNotices([{ id: `bg${i}`, text: "completed" }])(log);
+  expect(log.ended).toEqual(Array.from({ length: 1000 }, (_, i) => `bg${i + 10}`));
+  expect(restored(JSON.parse(JSON.stringify(log))).ended).toEqual(log.ended);
+});
+
+test("a record that comes late and a compaction that is taken back both keep which tasks had ended", () => {
+  const many = (from: string) => Array.from({ length: 121 }, (_, i) => ({ id: `${from}${i}`, text: "completed" }));
+  const heard = withNotices(many("heard"))(emptyLog());
+  expect(caughtUp(emptyLog(), heard).ended).toContain("heard0");
+  const before = withNotices(many("old"))(emptyLog());
+  const after = { ...before, round: before.round + 1, ended: [] };
+  expect(undone({ ...after, ended: ["new0"] }, before, after).ended).toEqual(["old0", "new0"]);
 });
 
 // ---- from one compaction to the next

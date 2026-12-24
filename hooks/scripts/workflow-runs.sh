@@ -51,13 +51,15 @@ task_from_transcript() {
 
 workflow_runs() {
   now=$(date +%s)
-  ls -t "$HOME"/.claude/projects/*/"$sid"/subagents/workflows/wf_*/journal.jsonl 2>/dev/null | head -"$MAX_RUNS" |
+  # The client's folder, which it can be told to have elsewhere than ~/.claude.
+  projects="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"
+  ls -t "$projects"/*/"$sid"/subagents/workflows/wf_*/journal.jsonl 2>/dev/null | head -"$MAX_RUNS" |
   while IFS= read -r journal; do
     rundir=${journal%/journal.jsonl}
     run=${rundir##*/}
     sessdir=${rundir%/subagents/workflows/*}
     terminal="$sessdir/workflows/$run.json"
-    script=$(ls "$HOME"/.claude/projects/*/"$sid"/workflows/scripts/*-"$run".js 2>/dev/null | head -1 || true)
+    script=$(ls "$projects"/*/"$sid"/workflows/scripts/*-"$run".js 2>/dev/null | head -1 || true)
     if [ -f "$terminal" ]; then
       fields=$(record_fields "$terminal")
       if [ -n "$fields" ]; then
