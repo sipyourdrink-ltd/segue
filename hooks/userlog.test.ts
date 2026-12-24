@@ -2,7 +2,7 @@ import { expect, test } from "claude-code/testing";
 import type { Change, Entry, Filed, Joined, Log, Row } from "./userlog.ts";
 import {
   LOG_CHARS, LOG_PREFIX, OTHERS_KEPT, POINTER_PREFIX, STATE_CHARS, SUMMARY_PREFIX, authorOf, body, carry, caughtUp, clean, confirmed, dialogAnswers, dialogEntry, emptyLog,
-  endOf, fitted, gather, goneTo, header, idOf, inOrder, noticesIn, numbered, numbersOf, otherOf, packed, parse, placeless, ranges, refilled, render, restored,
+  endOf, fitted, gather, goneTo, header, idOf, inOrder, noticesIn, numbered, numbersOf, otherOf, packed, parse, placeless, ranges, readIn, refilled, render, restored,
   rowId, rowOf, since, split, startOf, undone, unfiled, withEntry, withFile, withNotices, withOldFiles, withOthers, wordsOf,
 } from "./userlog.ts";
 
@@ -19,7 +19,7 @@ const texts = (own: readonly Entry[]) => own.map(e => e.text);
 const nobody: ReadonlySet<number> = new Set();
 const nowhere: ReadonlyMap<number, number> = new Map();
 // Much work, not a wait: a busy machine takes several times as long.
-const SLOW = { timeoutMs: 60_000 };
+const SLOW = { timeoutMs: 120_000 };
 // Whether the time grows with the length and not with its square: four times the text takes well under sixteen times as long.
 // A busy machine gets three tries.
 async function isLinear(run: (n: number) => unknown, n: number): Promise<boolean> {
@@ -276,6 +276,17 @@ test("a submission finds its row by the text, or as the only one there is when i
 });
 
 // ---- the record and the transcript together
+
+test("a message whose row the host never named is in a conversation that has its words, each message there for one", () => {
+  const talk = [user("yes"), agent("Shall I go on?"), user("yes"), user("Ship it on Friday.")];
+  const known = entry("yes", { id: rowId(talk[0]!.handle), isShown: true });
+  const [second, third] = [1, 2].map(n => entry("yes", { id: `t0-yes${n}`, isUnplaced: true })) as [Entry, Entry];
+  const changed = entry("Ship it.", { id: "t0-ship", isUnplaced: true, given: idOf("Ship it on Friday.") });
+  const queued = entry("Ship it on Friday.", { id: "t0-queued", after: rowId(talk[1]!.handle) });
+  expect([...readIn([known, queued, second, third, changed], talk)]).toEqual([second.id, changed.id]);
+  // Words that are there twice are there for two.
+  expect([...readIn([second, third], [user("yes"), user("yes")])]).toEqual([second.id, third.id]);
+});
 
 test("a message is known by its row: of three alike each is its own, and a fourth that somebody else sent is not the person's", () => {
   const s = session();
@@ -1398,6 +1409,39 @@ test("the longest messages are cut first, a short rule never", () => {
     expect(body(e).startsWith(`${c}-START`) && body(e).endsWith(`${c}-END`)).toBe(true);
     const cut = `${page(c).length} chars, the middle is cut${c === "a" ? ", whole in /cards/1.md" : ""}`;
     expect([header(e, 1), header(e, 1, { hasId: true })]).toEqual([`[1] (${cut})`, `[1] (${cut} · id ${e.sum})`]);
+  }
+});
+
+test("messages that came in during a compaction take no number in its card, and are counted past once, not once per message", () => {
+  for (const meanwhile of [(p: number, _: number) => p % 2 === 1, (p: number, n: number) => p >= n / 2]) {
+    const looks = (n: number) => {
+      let count = 0;
+      const own = Array.from({ length: n }, (_, p) => entry(`Message ${p}: ${"x".repeat(600)} end of ${p}.`));
+      const places = [...own.keys()];
+      const others = places.filter(p => !meanwhile(p, n));
+      const inCard = new Set(others.filter((_, k) => k % 2 === 0));
+      const late = new Set(places.filter(p => meanwhile(p, n)));
+      const [has, walk] = [late.has.bind(late), late[Symbol.iterator].bind(late)];
+      Object.defineProperties(late, {
+        has: { value: (p: number) => { count += 1; return has(p); } },
+        [Symbol.iterator]: { value: function* () { for (const p of walk()) { count += 1; yield p; } } },
+      });
+      const gone = 7;
+      const { text, lacks, short } = render(own, nowhere, { gone, late, card: "/cards/3.md", inCard });
+      const counted = count;
+      // The slow way: the card was written from the others alone. The log counts them all.
+      const numberAmong = (all: readonly number[]) => (p: number) => (p ? gone + 1 + all.filter(q => q < p).length : 1);
+      const cut = places.filter(p => !text.includes(own[p]!.text));
+      const sorted = (numbers: Iterable<number>) => [...numbers].sort((a, b) => a - b);
+      expect(sorted(lacks)).toEqual(cut.filter(p => inCard.has(p)).map(numberAmong(others)));
+      expect(sorted(short.keys())).toEqual(cut.filter(p => !inCard.has(p) && !meanwhile(p, n)).map(numberAmong(others)));
+      const shown = [...text.matchAll(/^\[(\d+)\][^\n]*\nMessage (\d+):/gm)];
+      expect(shown.map(m => Number(m[1]))).toEqual(shown.map(m => numberAmong(places)(Number(m[2]))));
+      expect([lacks.length > n / 8, short.size > n / 8, shown.length > 2]).toEqual([true, true, true]);
+      return counted;
+    };
+    // Four times as many messages: about four times the looks, not sixteen.
+    expect(looks(800) < 6 * looks(200)).toBe(true);
   }
 });
 

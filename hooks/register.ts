@@ -16,8 +16,8 @@ import type { Change, Entry, Filed, Gathered, Joined, Launch, Log, Notice, Rende
 import {
   LOG_PREFIX, POINTER_PREFIX, SUMMARY_PREFIX, answered, asRanges, authorOf, body, carry, caughtUp, confirmed, dialogAnswers, dialogEntry, emptyLog, endOf,
   endSaid, fitted, gather, goneTo, hashOf, header, idOf, inOrder, isAnsweredInDialog, isLog, isOurs, isShortReply, isSpent, listed, missing, noticesIn,
-  numbered, numbersOf, otherIn, otherOf, packed, placeless, ranges, refilled, render as renderLog, restored, rowId, rowless, rowOf, says, since, sinceSaid,
-  spans, split, startOf, undone, unfiled, withEntry, withFile, withNotices, withOldFiles, withOthers, wordsOf,
+  numbered, numbersOf, otherIn, otherOf, packed, placeless, ranges, readIn, refilled, render as renderLog, restored, rowId, rowless, rowOf, says, since,
+  sinceSaid, spans, split, startOf, undone, unfiled, withEntry, withFile, withNotices, withOldFiles, withOthers, wordsOf,
 } from "./userlog.ts";
 
 type Engine = EngineInterface;
@@ -43,12 +43,13 @@ type Settings = { model: string; effort: (typeof EFFORTS)[number]; censusCommand
 // `over` the record before the first compaction that it did not take: both go with whatever record it gives next. `past` has
 // the rows that the last compaction began with, and `was`, of each of the last ones, its log and what `heard` was then. `landing` is how many compactions are
 // putting their record together. `unread` are the files of the record that could not be read.
-// `open` has the submissions on their way, each with the rows that have come into the transcript since it began; `order`
-// says, by the id of what it became, which one each was of all in this process. `sid` is empty where the host did not say
-// which session it is; `home` is the one that it named last then, if any.
+// `open` has the submissions on their way: the rows that have come into the transcript since each began, and what was typed.
+// `order` says, by the id of what it became, which one each was of all in this process. `sid` is empty where the host did not
+// say which session it is; `home` is the one that it named last then, if any, and `rows` are the messages of a compaction
+// that stand for its session.
 type Memory = {
-  sid: string; home: string; handoffDir: string; whole: Map<string, string>; chars: number; mine?: { log: Log; version: number } | undefined; heard?: Log | undefined;
-  over?: Log | undefined; landing: number; unread: Log["files"]; open: Set<Row[]>; order: Map<string, number>;
+  sid: string; home: string; rows?: ReadonlySet<string>; handoffDir: string; whole: Map<string, string>; chars: number;
+  mine?: { log: Log; version: number } | undefined; heard?: Log | undefined; over?: Log | undefined; landing: number; unread: Log["files"]; open: Map<Row[], string>; order: Map<string, number>;
   queue: Promise<unknown>; past?: ReadonlySet<string> | undefined; was?: { log: string; heard: Log }[];
   // The words that the last log closes for no more than a message on its way, and which submission that was.
   first?: { turn: number; sum: string } | undefined;
@@ -94,7 +95,7 @@ type Base = {
 };
 
 // What the small model reads of the transcript at most: up to 190k tokens where it is dense with paths, ids and code. Real
-// ones are far shorter: 84,000 characters in the median of 384 compactions, and 213,000 in the longest.
+// ones are far shorter.
 const MAX_CHARS = 420_000;
 const HEAD_CHARS = 40_000;
 // The effort levels $.model.complete accepts; anything else falls back to low.
@@ -124,15 +125,18 @@ const UNENDED = ["running", "waiting", "pending"];
 const TAKING_MS = 50;
 const CALL_TRIES = 100;
 const AGAIN_TRIES = 10;
+const NAMING_TRIES = 200;
 const CARD_TRIES = 600;
 // How many of the newest messages are looked at for what a reply answers.
 const RECENT = 8;
 // What of the user log the agent is asked to read in the card at once.
 const ASKED_CHARS = 24_000;
 const AGENT_PROMPT_CHARS = 6000;
-// The limit of the reply. On real conversations a reply takes 6,300 tokens in the median and up to 9,000, one that has the
-// card twice up to 10,300.
+// The limit of the reply, with room for one that has the card twice.
 const ANSWER_TOKENS = 16_000;
+// What the small model is shown of each part of a reply when it is asked about one, and what it may take to answer.
+const CHECK_CHARS = 4000;
+const CHECK_TOKENS = 2000;
 const MIN_SUMMARY_CHARS = 200;
 const MIN_HANDOFF_CHARS = 200;
 // The agent's last messages in the card, verbatim.
@@ -205,6 +209,16 @@ const PREVIOUS_CARD_INSTRUCTION =
   "<previous_card> is the card of the compaction before this one. Its open lines, results, limits and traps still hold unless the " +
   "transcript shows otherwise: carry them over, update their state, and leave out only what was finished, withdrawn or proved wrong " +
   "since. A result stays whole for as long as a part of the plan is open.";
+
+const CHECK_SYSTEM = "You check what another model wrote. You answer with one word.";
+
+const CHECK_INSTRUCTION =
+  "Another model was to write these two blocks about a conversation between a user and an AI agent: a summary, and a card with sections. " +
+  "Does each of the two say what happened in such a conversation: what was asked, done, found or decided?\n\n" +
+  "One does not if it says instead that its writer has no conversation, cannot read it, will not sum it up or needs it sent, or if it has " +
+  "nothing but empty or unknown entries, whatever it quotes beside that. What the agent or the user lacked, asked for or refused in the " +
+  "course of the work is part of what happened, and no reason against it.\n\n" +
+  "Answer with one word: ACCOUNT if both do, REFUSAL if one of them does not.";
 
 function clip(s: string | undefined, n: number): string {
   if (!s) return "";
@@ -322,7 +336,14 @@ const CODE = /^(?: {4}| {0,3}\t)/;
 // No card nests this far, and every line pays for each level.
 const DEEPEST = 16;
 const columns = (line: string): string => line.split("\t").reduce((out, part) => out + " ".repeat(4 - (out.length % 4)) + part);
-function scan(text: string, asWritten = false): { own: string; open: string; at: number } {
+// How far a card is indented as a whole: as far as its goal, and where that stands there more than once, as the one furthest out.
+// A goal that a fence quotes, in a message of the user too, is not one of them.
+const marginOf = (text: string): string => {
+  const { quoted } = scan(text, true);
+  const margins = text.split("\n").flatMap((line, i) => (quoted.has(i) ? [] : line.match(/^[ \t]*(?=(?:<handoff>[ \t]*)?## Goal and repo\b)/) || []));
+  return margins.reduce((out, margin) => (columns(margin).length < columns(out).length ? margin : out), margins[0] ?? "");
+};
+function scan(text: string, asWritten = false): { own: string; open: string; at: number; quoted: ReadonlySet<number> } {
   // The containers that are open, outermost first: 0 is a block quote, a number the columns that an item's text stands in.
   const inside: number[] = [];
   // The innermost is an item with nothing in it yet: a blank line ends it.
@@ -332,12 +353,13 @@ function scan(text: string, asWritten = false): { own: string; open: string; at:
   let isLink = false;
   let open = "";
   let at = 0;
-  let margin: string | undefined;
+  // The lines that a fence takes in.
+  const quoted = new Set<number>();
+  const margin = asWritten ? "" : marginOf(text);
   const blank = (line: string) => line.replace(/[^\r]/g, " ");
   const own = text.split("\n").map((line, i) => {
     const whole = line.replace(/\r$/, "");
-    if (!open) margin ??= whole.match(/^([ \t]*)(?:<handoff>[ \t]*)?## Goal and repo\b/)?.[1];
-    const said = !asWritten && margin && CODE.test(margin) && whole.startsWith(margin) ? whole.slice(margin.length) : whole;
+    const said = CODE.test(margin) && whole.startsWith(margin) ? whole.slice(margin.length) : whole;
     let rest = columns(said);
     let depth = 0;
     for (; depth < inside.length; depth++) {
@@ -353,6 +375,7 @@ function scan(text: string, asWritten = false): { own: string; open: string; at:
     if (open && isAll) {
       const end = rest.match(/^ {0,3}(`{3,}|~{3,}) *$/)?.[1];
       if (end && end[0] === open[0] && end.length >= open.length) open = "";
+      quoted.add(i);
       return blank(line);
     }
     open = "";
@@ -404,7 +427,7 @@ function scan(text: string, asWritten = false): { own: string; open: string; at:
     isRunning = kind === "text";
     return (kind === "heading" && !inside.length) || (kind === "text" && !CODE.test(said)) ? line : blank(line);
   }).join("\n");
-  return { own, open: inside.length ? "" : open, at };
+  return { own, open: inside.length ? "" : open, at, quoted };
 }
 
 // A small model also puts the whole card between fences. The one right before the card's first heading quotes nothing.
@@ -518,40 +541,46 @@ function unquoted(text: string, talk: string): string {
   return out + text.slice(at);
 }
 
-// What a summary is checked by: the words of what was asked, and the names and words that the conversation has besides. The
-// words are those of the agent, and those together with what its tools gave.
-type Said = { asked: ReadonlySet<string>; names: ReadonlySet<string>; words: readonly ReadonlySet<string>[] };
-
-// Whether a summary or a card, its quotations left out, is one of this conversation; a reply has to pass with both. An answer
-// in the right shape can still be a refusal, or say that there was nothing to read, in any language. Its phrases do not tell
-// it: a true one can begin with "Unfortunately", or be about transcripts. Nor does what it repeats, the request or the agent's
-// last report, for a refusal can do that too. So what counts is what it says of the work in its own words: names and words
-// that only the agent or a tool gave, those of the instructions left out. Tried on 589 replies from real conversations, one of
-// which is refused, and on 42,642 that 434 refusals in 21 languages were put together to, many with the request, the agent's
-// messages or its names quoted in both parts: one is taken. A true reply that is refused costs the built-in summary, no more.
-// With little said that happens: to 13 of 21 real conversations of four to eight messages, and to 6 of 53 of nine to sixty.
-const MANY_NAMES = 12;
-const SOME_NAMES = 4;
-// So many words are to be shared, and as many again as the conversation has thirties; but no more than this share of what
-// was said, or a short talk could not have them, and no less than this share of what the summary says.
-const MIN_WORDS = 24;
-const SHARE = 0.15;
-const FEWEST_WORDS = 4;
-// A refusal shares that many with a talk in which the agent, too, lacked something and asked for it. The card is longer, and
-// has to have as many words of the talk as names.
-const FEWEST_IN_CARD = MANY_NAMES;
-const ASKED = wordsIn(SYSTEM + SUMMARY_INSTRUCTION + HANDOFF_INSTRUCTION + PREVIOUS_CARD_INSTRUCTION);
-function isGrounded(text: string, said: Said, fewest = FEWEST_WORDS): boolean {
+// What a reply is checked by: the names and words that only the agent or its tools gave. Those of the request and of the
+// instructions show nothing, for a refusal repeats them.
+type Said = { names: ReadonlySet<string>; words: ReadonlySet<string> };
+const ASKED = wordsIn("assistant " + SYSTEM + SUMMARY_INSTRUCTION + HANDOFF_INSTRUCTION + PREVIOUS_CARD_INSTRUCTION);
+// How many of them a text has. The words that a name is made of are not counted beside it.
+function sharedIn(text: string, said: Said): { names: number; words: number } {
   const names = [...namesIn(text)];
-  const known = names.filter(name => said.names.has(name)).length;
-  if (known >= MANY_NAMES) return true;
   const inNames = names.join(" ").toLowerCase();
-  const own = [...wordsIn(text)].filter(word => !ASKED.has(word) && !said.asked.has(word) && !inNames.includes(word));
-  return said.words.some(words => {
-    // The more there is, the more of any text stands in it by chance. Beside some names of the agent half as many are enough.
-    const [least, half] = known >= SOME_NAMES ? [FEWEST_WORDS, 0.5] : [fewest, 1];
-    return own.filter(word => words.has(word)).length >= Math.max(least, SHARE * own.length, Math.min(SHARE * words.size, MIN_WORDS + words.size / 30) * half);
+  return {
+    names: names.filter(name => said.names.has(name)).length,
+    words: [...wordsIn(text)].filter(word => said.words.has(word) && !inNames.includes(word)).length,
+  };
+}
+
+// Why a reply is not taken for an account of this conversation, and nothing where it is. One in the right shape can still be a
+// refusal, or say that there was nothing to read, in any language. Its words do not tell: a true one can begin with
+// "Unfortunately", or be about an agent that lacked something and asked for it. So the small model is asked, and sees the reply
+// alone. That it is of this conversation shows in each part by what that has of it, be it little, quotations left out. Where
+// no answer comes, only a dozen names in each part do. In the place of a true reply that is not taken the built-in summary runs,
+// and the card has what segue knows by itself.
+type Request = { effort: Settings["effort"]; system: string; prompt: string; maxTokens: number; timeoutMs: number };
+type Ask = (request: Request) => Promise<{ text?: string; why: string }>;
+const FEWEST_SHARED = 2;
+const MANY_NAMES = 12;
+const NO_ACCOUNT = "a reply that is no summary of this conversation";
+async function doubtOf(ask: Ask, summary: string, handoff: string, talk: string, said: Said): Promise<string> {
+  // A summary that is too short is not used, whatever it says: the card beside it speaks for itself.
+  const isShort = summary.length < MIN_SUMMARY_CHARS;
+  const shared = (isShort ? [handoff] : [summary, handoff]).map(text => sharedIn(unquoted(text, talk), said));
+  if (shared.some(({ names, words }) => names + words < FEWEST_SHARED)) return NO_ACCOUNT;
+  const isNamed = shared.every(({ names }) => names >= MANY_NAMES);
+  if (isShort && isNamed) return "";
+  const [first, second] = [summary, handoff].map(text => inert(clipMiddle(text, CHECK_CHARS)));
+  const { text, why } = await ask({
+    effort: "low", system: CHECK_SYSTEM, prompt: `<summary>\n${first}\n</summary>\n\n<handoff>\n${second}\n</handoff>\n\n${CHECK_INSTRUCTION}`,
+    maxTokens: CHECK_TOKENS, timeoutMs: 30_000,
   });
+  const answer = text?.match(/^\W*(ACCOUNT|REFUSAL)\b/i)?.[1]?.toUpperCase();
+  if (answer) return answer === "ACCOUNT" ? "" : NO_ACCOUNT;
+  return isNamed ? "" : `no clear answer from the check of the reply${why ? `: ${why}` : ""}`;
 }
 
 // The desktop app's plan tool, and the tool that states the whole list.
@@ -635,12 +664,17 @@ async function clockNow($: Engine): Promise<number> {
 
 // The session that the host named last, to whatever call.
 let latest = "";
-async function sessionId($: Engine, asked?: Promise<string>): Promise<string> {
+async function sessionId($: Engine, asked = askedId($)): Promise<string> {
   try {
-    const sid = String(await inTime($, asked || $.session.id(), "session.id"));
+    const sid = await inTime($, asked, "session.id");
     latest = sid || latest;
     return sid;
   } catch (_) { return ""; }
+}
+// The host can refuse a call, or name none, so it is asked twice. Both at once: after a refusal another session can be running.
+async function askedId($: Engine): Promise<string> {
+  const ask = async () => String(await $.session.id() || "") || Promise.reject(new Error("no name"));
+  return Promise.any([ask(), ask()]);
 }
 
 async function homeDir($: Engine): Promise<string> {
@@ -1292,7 +1326,7 @@ const order = new Map<string, number>();
 function memoryOf(sid: string, handoffDir: string, before = ""): Memory {
   let memory = memories.get(sid);
   if (!memory) {
-    memory = { sid, home: sid || before, handoffDir, whole: new Map(), chars: 0, landing: 0, unread: [], open: new Set(), order, queue: Promise.resolve() };
+    memory = { sid, home: sid || before, handoffDir, whole: new Map(), chars: 0, landing: 0, unread: [], open: new Map(), order, queue: Promise.resolve() };
     if (sid) memories.set(sid, memory);
   }
   return memory;
@@ -1300,33 +1334,61 @@ function memoryOf(sid: string, handoffDir: string, before = ""): Memory {
 // The memory for a call, and the host's answer about its session: that can come after the call has gone on without it.
 async function asking($: Engine, handoffDir: string): Promise<{ memory: Memory; asked: Promise<string> }> {
   const before = latest;
-  const asked = (async () => String(await $.session.id() || ""))();
-  return { memory: memoryOf(await sessionId($, asked), handoffDir, before), asked };
+  const asked = askedId($);
+  const sid = await sessionId($, asked);
+  return { memory: memoryOf(sid, handoffDir, before), asked };
+}
+// The memory for a compaction. Where the host does not say in time whose it is, the session that runs by then is taken for it
+// if the conversation there has any of its messages. Otherwise those stand for its session.
+async function compacting($: Engine, messages: Messages, handoffDir: string): Promise<Memory> {
+  const first = await sessionId($);
+  if (first) return memoryOf(first, handoffDir);
+  const rows = namesOf(messages);
+  const sid = await sessionId($);
+  return sid && await hasAny($, rows) ? memoryOf(sid, handoffDir) : { ...memoryOf("", handoffDir), rows };
+}
+// Whether the running session's conversation has any of these messages, as far as the host tells.
+async function hasAny($: Engine, rows: ReadonlySet<string>): Promise<boolean> {
+  const now = rows.size ? await inTime($, conversationNow($)).catch(() => undefined) : undefined;
+  return !now?.names || [...rows].some(name => now.names!.has(name));
 }
 // The store and the messages that the host gives are the running session's. A hook that ends after /clear or /resume would take
 // another's for its own: it asks which one runs once it has them, and again before it writes.
 async function isAtHome($: Engine, memory: Memory): Promise<boolean> {
+  if (memory.rows) return hasAny($, memory.rows);
   const running = memory.home && await sessionId($);
   return !running || running === memory.home;
 }
-// What a call without the id could not put into the engine's record goes to the session that the host names after all.
-function adopt($: Engine, nobodys: Memory, asked: Promise<string>): void {
-  void asked.then(async sid => {
-    if (!sid) return;
+// What a call without the id could not put into the engine's record goes to the session that the host names after all. It is
+// waited for so long like one that is being recorded; the name can come later still.
+async function adopt($: Engine, nobodys: Memory, asked: Promise<string>): Promise<void> {
+  const { heard } = nobodys;
+  const adopted = asked.then(async sid => {
     const memory = memoryOf(sid, nobodys.handoffDir);
     for (const [id, text] of nobodys.whole) remember(memory, id, text);
-    const { heard } = nobodys;
     if (!heard) return;
-    for (const e of heard.own) await record($, memory, withEntry(e, heardAfter(memory, order.get(e.id) || 0)));
+    // A compaction can have ended meanwhile that began with its row.
+    const now = (e: Entry) => (e.isShown && memory.past?.has(e.id) ? rowless(e) : e);
+    for (const e of heard.own) await record($, memory, withEntry(now(e), heardAfter(memory, order.get(e.id) || 0)));
     await record($, memory, log => withNotices(heard.notices)(withOthers(heard.others)(log)));
-  }).catch(() => undefined);
+  });
+  // Where the engine took the change, nothing waits for the name: only what this process alone has whole goes over then.
+  if (!heard) return void adopted.catch(() => undefined);
+  taking.set(adopted, nobodys);
+  try {
+    await inTime($, adopted, "", NAMING_TRIES);
+  } catch (_) {
+    if (heard.own.length) $.ui.log("segue: a message is in no record: the host does not say which session it was sent in");
+  } finally {
+    taking.delete(adopted);
+  }
 }
 // Whether what is of the one can be of the other's session.
 const mayShare = (of: Memory | undefined, memory: Memory): boolean => !of?.sid || !memory.sid || of === memory;
-// Those that are being recorded, and in whose. While one is on its way whose session is not known, no row is known to be
-// anybody's: `strangers` has those.
+// Those that are being recorded, and in whose. `strangers` has the ones on their way whose session is not known, with what was
+// typed, like a session's `open`: a row that reads like one of them is its, and not that of a message sent here.
 const taking = new Map<Promise<void>, Memory>();
-const strangers = new Set<Row[]>();
+const strangers = new Map<Row[], string>();
 
 // All that comes in is counted as its hook begins, before anything is waited for: `submissions` is how many there were, and
 // `coming` which of them are not in the record yet, and in whose. The first of those as a compaction began is in `began`.
@@ -1341,6 +1403,8 @@ const isSilent = (e: Frozen<PromptSubmitInput>): boolean => Boolean(e.command &&
 const authorFor = (e: Frozen<PromptSubmitInput>, words: string) =>
   (e.origin?.kind === "task-notification" ? "other" : authorOf({ origin: e.origin, isMeta: e.isMeta === true, isSilent: isSilent(e) }, words));
 const began = new WeakMap<object, number>();
+// Whose each compaction was taken to be as it began: after an error in its hook another session can be running.
+const takenFor = new WeakMap<object, Memory>();
 function firstNew(compaction: object): number {
   const first = began.get(compaction) ?? Math.min(submissions + 1, ...coming.keys());
   began.set(compaction, first);
@@ -1352,6 +1416,8 @@ function firstNew(compaction: object): number {
 // or a resume brings the engine's record at a new version, and that one counts, with what it has not taken yet.
 async function readLog($: Engine, memory: Memory): Promise<{ log: Log; version: number | undefined }> {
   const without = () => ({ log: memory.mine?.log || memory.heard || emptyLog(), version: undefined });
+  // A call that knows of no session at all goes by the one that runs as it begins to read.
+  if (!memory.rows) memory.home ||= await sessionId($);
   let held: { value?: unknown; version: number };
   try {
     held = await inTime($, $.state.get(LOG), "state.get");
@@ -1629,7 +1695,7 @@ async function take($: Engine, memory: Memory, e: Frozen<PromptSubmitInput>, giv
   const typed = String(e.text || "");
   const words = wordsOf(e.origin, typed);
   // Its row is taken before anything is waited for: another submission can end meanwhile, and looks for its own.
-  const isAlone = memory.open.size === 0;
+  const isAlone = memory.open.size + strangers.size === 0;
   // What was sent before it and is still on its way may have answered the agent already.
   const isUnsure = unheard(memory).some(other => other < turn);
   const row = rowOf(rows, [given, typed, words], isAlone);
@@ -1729,27 +1795,27 @@ async function joinedWith($: Engine, e: Input, memory: Memory): Promise<Base> {
   // What was not recorded yet as the compaction began can have come into the transcript behind these messages. It was not
   // taken back: it goes behind the compaction, like all that comes in meanwhile, and what was said after it does too. So
   // does what was said after a message that the record still lacks.
-  const names = namesOf(e.messages);
+  const there = new Set([...namesOf(e.messages), ...readIn(log.own, e.messages)]);
   const turns = new Set(log.own.map(m => memory.order.get(m.id)));
   const isAhead = heardAfter(memory, Math.min(...open.filter(turn => !turns.has(turn))));
-  const behind = log.own.findIndex(m => !names.has(m.id) && ((m.isShown && isNew(m.id)) || isAhead(m.id)));
-  const before = behind < 0 ? log : { ...log, own: log.own.filter((m, i) => i < behind || names.has(m.id)) };
+  const behind = log.own.findIndex(m => !there.has(m.id) && ((m.isShown && isNew(m.id)) || isAhead(m.id)));
+  const before = behind < 0 ? log : { ...log, own: log.own.filter((m, i) => i < behind || there.has(m.id)) };
   // With one message on its way, and none kept back above, a row that the record does not know is that one: nothing came
   // between it and what was said before it.
   const isUnsure = unheard(memory).length + (behind < 0 ? 0 : 1) > 1;
   const joined = gather(before, e.messages, memory.whole, e.trigger === "manual", isUnsure);
   // A card that was moved or deleted is not named as the place where a message stands.
   const cards = [...new Set([before.card, ...joined.own.map(m => m.card || "")])].filter(Boolean);
-  const there = new Set((await Promise.all(cards.map(async card => ((await fsExists($, card)) ? card : "")))).filter(Boolean));
+  const onDisk = new Set((await Promise.all(cards.map(async card => ((await fsExists($, card)) ? card : "")))).filter(Boolean));
   const own = joined.own.map((m): Entry => {
     const { card, ...rest } = m;
-    return !card || there.has(card) ? m : { ...rest, isUnsaved: true };
+    return !card || onDisk.has(card) ? m : { ...rest, isUnsaved: true };
   });
   // Whose words such a block has, nobody can say: the card has it, but not as the person's.
   const parts = [...joined.speakers.values()].filter(s => s.rest && own[s.place]?.isPart);
   return {
     before, joined: { ...joined, own }, safe: await Promise.all(own.map(m => masked($, m))),
-    isBlind: isBlind(memory, version), hasCards: there.has(before.card), unread: memory.unread,
+    isBlind: isBlind(memory, version), hasCards: onDisk.has(before.card), unread: memory.unread,
     apart: new Map(await Promise.all(parts.map(async s => [s.place, clip(await mask($, s.rest), APART_CHARS)] as const))),
   };
 }
@@ -1776,7 +1842,7 @@ async function handOver($: Engine, e: Input, settings: Settings, memory: Memory,
   }).join("\n\n");
   const transcript = render(e.messages, speakers, MAX_CHARS - lacking.length);
   if (!transcript) return undefined;
-  const sid = await sessionId($);
+  const { sid } = memory;
   const home = await homeDir($);
   const config = await configDir($) || (home && `${home}/.claude`);
   const dir = await cardFolder($, handoffDir);
@@ -1807,60 +1873,51 @@ async function handOver($: Engine, e: Input, settings: Settings, memory: Memory,
     ? `\n\n${e.trigger === "manual" ? "The user" : "The plugin that asked for this compaction"} also asked: ${inert(e.instructions)}\n` +
       "Follow it in the summary. In the card follow it for what to keep; the card's sections and line format stay as specified."
     : "";
-  let answer = "";
-  let why = "";
-  let usage = "";
+  const spent = { in: 0, out: 0 };
+  const ask: Ask = async request => {
+    try {
+      const r = await $.model.complete({ model, ...request }, ...(givenUp.signal ? [{ signal: givenUp.signal }] : []));
+      if (!r.isAnswered) return { why: r.reason };
+      spent.in += r.usage.input_tokens;
+      spent.out += r.usage.output_tokens;
+      return { text: r.text, why: "" };
+    } catch (err) {
+      return { why: `error: ${err}` };
+    }
+  };
   // What a program asked in the person's place, a scheduled prompt or a command written out, is no more evidence than their
   // own words. Notices are: they bring what a subagent found.
   const isRequest = (m: Frozen<SessionMessage>, i: number) => joined.hosts.has(i) && !noticesIn(m.text || "").length;
   const requests = [...own, ...speakers.values(), ...e.messages.filter(isRequest)].map(m => m.text || "").join("\n");
   const [asked, given] = [wordsIn(requests), namesIn(requests)];
-  const isSummary = (m: Frozen<SessionMessage>) => (m.text || "").trimStart().startsWith(SUMMARY_PREFIX);
-  const byAgent = e.messages.filter(m => m.role === "assistant" || isSummary(m));
   const said: Said = {
-    asked, names: new Set([...namesIn(transcript)].filter(name => !given.has(name))),
-    words: [byAgent.map(m => m.text || "").join("\n"), transcript].map(text => new Set([...wordsIn(text)].filter(word => !asked.has(word)))),
+    names: new Set([...namesIn(transcript)].filter(name => !given.has(name))),
+    words: new Set([...wordsIn(transcript)].filter(word => !asked.has(word) && !ASKED.has(word))),
   };
-  // Where next to nothing was said beside the request, no summary could be told from a refusal. The built-in one costs little then.
-  const least = said.names.size < SOME_NAMES ? FEWEST_IN_CARD : FEWEST_WORDS;
-  const isTooFew = (words: ReadonlySet<string>) => [...words].filter(word => !ASKED.has(word)).length < least;
-  if (said.names.size < MANY_NAMES && said.words.every(isTooFew)) why = "too little here to check a summary by";
-  else try {
-    const r = await $.model.complete({
-      model,
-      effort,
-      system: SYSTEM,
-      prompt: `<transcript>\n${transcript}\n</transcript>\n\n` +
-        (lacking ? "<user_log>\nMessages of the user that the transcript does not show: from before an earlier compaction, or sent while a turn was running. " +
-          "They count like its USER turns, one that the host does not vouch for like its USER? turns.\n\n" + lacking + "\n</user_log>\n\n" : "") +
-        (previous ? `<previous_card>\n${inert(clipMiddle(previous, PREVIOUS_CARD_CHARS))}\n</previous_card>\n\n` : "") +
-        (state ? `<census>\n${inert(state)}\n</census>\n\n` : "") +
-        (todos.length ? `<todos>\n${inert(JSON.stringify(todos, null, 1))}\n</todos>\n\n` : "") +
-        (previous ? PREVIOUS_CARD_INSTRUCTION + "\n\n" : "") +
-        `In the <summary> block: ${SUMMARY_INSTRUCTION}\n\n` +
-        `In the <handoff> block: ${HANDOFF_INSTRUCTION}${extra}`,
-      maxTokens: ANSWER_TOKENS,
-      timeoutMs: 180_000,
-    }, ...(givenUp.signal ? [{ signal: givenUp.signal }] : []));
-    if (r.isAnswered) {
-      answer = r.text;
-      usage = `in ${r.usage.input_tokens} out ${r.usage.output_tokens}`;
-    } else {
-      why = r.reason;
-    }
-  } catch (err) {
-    why = `error: ${err}`;
-  }
+  // Where the agent and its tools said next to nothing, no reply could pass.
+  const isTooLittle = said.names.size + said.words.size < FEWEST_SHARED;
+  const answer: { text?: string; why: string } = isTooLittle ? { why: "too little here to check a summary by" } : await ask({ effort, system: SYSTEM, prompt:
+    `<transcript>\n${transcript}\n</transcript>\n\n` +
+      (lacking ? "<user_log>\nMessages of the user that the transcript does not show: from before an earlier compaction, or sent while a turn was running. " +
+        "They count like its USER turns, one that the host does not vouch for like its USER? turns.\n\n" + lacking + "\n</user_log>\n\n" : "") +
+      (previous ? `<previous_card>\n${inert(clipMiddle(previous, PREVIOUS_CARD_CHARS))}\n</previous_card>\n\n` : "") +
+      (state ? `<census>\n${inert(state)}\n</census>\n\n` : "") +
+      (todos.length ? `<todos>\n${inert(JSON.stringify(todos, null, 1))}\n</todos>\n\n` : "") +
+      (previous ? PREVIOUS_CARD_INSTRUCTION + "\n\n" : "") +
+      `In the <summary> block: ${SUMMARY_INSTRUCTION}\n\n` +
+      `In the <handoff> block: ${HANDOFF_INSTRUCTION}${extra}`,
+    maxTokens: ANSWER_TOKENS, timeoutMs: 180_000,
+  });
   if (givenUp.is()) return undefined;
-  let parsed = blocks(answer);
+  let { why } = answer;
+  let parsed = blocks(answer.text || "");
   if (parsed.handoff) {
     // One that repeats the summary before it is as good as that one was.
+    const isSummary = (m: Frozen<SessionMessage>) => (m.text || "").trimStart().startsWith(SUMMARY_PREFIX);
     const talk = render(e.messages.map(m => (isSummary(m) ? { ...m, text: "" } : m)), speakers, MAX_CHARS);
-    // A summary that is too short to be used is too short to be judged as well.
-    const isKnown = parsed.summary.length < MIN_SUMMARY_CHARS || isGrounded(unquoted(parsed.summary, talk), said);
-    if (!isKnown || !isGrounded(unquoted(parsed.handoff, talk), said, FEWEST_IN_CARD)) {
-      parsed = { summary: "", handoff: "", why: "a reply that is no summary of this conversation" };
-    }
+    const doubt = await doubtOf(ask, parsed.summary, parsed.handoff, talk, said);
+    if (givenUp.is()) return undefined;
+    if (doubt) parsed = { summary: "", handoff: "", why: parsed.summary.length < MIN_SUMMARY_CHARS ? "short reply" : doubt };
   }
   const text = await mask($, parsed.summary);
   const summary = text.length >= MIN_SUMMARY_CHARS ? text : "";
@@ -1891,7 +1948,7 @@ async function handOver($: Engine, e: Input, settings: Settings, memory: Memory,
         if (!dir) throw new Error("no home folder");
         if (!sid) throw new Error("no session id");
         const source = modelWrote ? `${model} from the transcript and a census of the machine`
-          : "segue (the model wrote no card) from the transcript";
+          : "segue (without a card of the model) from the transcript";
         const has = { ...headed(sections), hasLast: Boolean(talk.main), hasRunning: Boolean(live) };
         const saved = saveHandoff($, sid, dir, source, e, previous ? previousPath : "", main, log, talk.kept, has);
         return { card: await inTime($, saved, "", CARD_TRIES), inCard: log.inCard };
@@ -1914,7 +1971,8 @@ async function handOver($: Engine, e: Input, settings: Settings, memory: Memory,
   const host = summary ? await hostLabel($) : "";
   const announce = (card: Card | undefined) => {
     if (summary) {
-      $.ui.log(`segue${host ? ` [${host}]` : ""}: ${e.trigger} by ${model}, ${usage}` + (card ? `, handoff ${card.path}` : ", no handoff"));
+      $.ui.log(`segue${host ? ` [${host}]` : ""}: ${e.trigger} by ${model}, in ${spent.in} out ${spent.out}` +
+        (card ? `, handoff ${card.path}` : ", no handoff"));
       $.ui.toast(card ? `handoff card: ${card.path}` : "summary written, no handoff card");
     } else {
       $.ui.log(`segue: fallback to built-in (${why})`);
@@ -2106,25 +2164,26 @@ export const register: Register = (on, options) => {
   // it out.
   on("prompt.submit", async ($, e, next) => {
     const turn = submissions += 1;
+    const landed = () => { coming.delete(turn); theirs.delete(turn); };
+    let adopted: Promise<void> | undefined;
     coming.set(turn, undefined);
     if (authorFor(e, wordsOf(e.origin, String(e.text || ""))) !== "other") theirs.add(turn);
     try {
       const { memory, asked } = await asking($, settings.handoffDir);
       coming.set(turn, memory);
       const rows: Row[] = [];
-      memory.open.add(rows);
-      if (!memory.sid) strangers.add(rows);
+      for (const open of memory.sid ? [memory.open] : [memory.open, strangers]) open.set(rows, String(e.text || ""));
       let r: Awaited<ReturnType<typeof next>>;
       try { r = await next(e); } finally { memory.open.delete(rows); strangers.delete(rows); }
       if (r && typeof r.drop === "string") return r;
       const taken = take($, memory, e, String((r && typeof r.text === "string" ? r.text : e.text) || ""), rows, turn);
       taking.set(taken, memory);
       try { await taken; } finally { taking.delete(taken); }
-      if (!memory.sid) adopt($, memory, asked);
+      if (!memory.sid) adopted = adopt($, memory, asked);
       return r;
     } finally {
-      coming.delete(turn);
-      theirs.delete(turn);
+      if (adopted) void adopted.finally(landed);
+      else landed();
     }
   }).catch(($, e, next) => {
     $.ui.log(`segue: a prompt was not recorded: ${next.error?.message}`);
@@ -2137,7 +2196,9 @@ export const register: Register = (on, options) => {
     if (agentId || m.type !== "user" || m.isMeta || !uuid) return await next(e);
     const memory = memoryOf(await sessionId($), settings.handoffDir);
     const row: Row = { id: rowId(uuid), text: textOf(m.content) };
-    const open = strangers.size ? [] : [...memory.open];
+    const alike = (open: ReadonlyMap<Row[], string>) => [...open].flatMap(([rows, typed]) => (says(row.text, typed) ? [rows] : []));
+    const strange = alike(strangers);
+    const open = !strange.length ? [...memory.open.keys()] : strange.length + alike(memory.open).length === 1 ? strange : [];
     for (const rows of open) rows.push(row);
     try {
       const r = await next(e);
@@ -2166,7 +2227,7 @@ export const register: Register = (on, options) => {
       if (memory.sid) recordLater(memory, change);
       else await record($, memory, change);
     }
-    if (!memory.sid) adopt($, memory, asked);
+    if (memory.heard && !memory.sid) void adopt($, memory, asked);
     return await next(e);
   }).catch((_$, e, next) => next(e));
 
@@ -2176,7 +2237,8 @@ export const register: Register = (on, options) => {
     if (e.agentId) return await next(e);
     if (e.trigger === "precompute") return { skip: "segue: summarised when the compaction runs" };
     firstNew(e);
-    const memory = memoryOf(await sessionId($), settings.handoffDir);
+    const memory = await compacting($, e.messages, settings.handoffDir);
+    takenFor.set(e, memory);
     // Hosts before 2.1.329 may not say it.
     const givenUp: GivenUp = { signal: next.signal, is: () => Boolean(next.signal?.aborted) };
     const made = await handOver($, e, settings, memory, givenUp);
@@ -2196,7 +2258,7 @@ export const register: Register = (on, options) => {
     $.ui.log(`segue: error, fallback to built-in: ${next.error?.message}`);
     const res = await next(e);
     if (!res.messages) return res;
-    const memory = memoryOf(await sessionId($), settings.handoffDir);
+    const memory = takenFor.get(e) || await compacting($, e.messages, settings.handoffDir);
     return { ...res, messages: await resumed($, e, settings, memory, await recovered($, e, memory), res.messages, givenUp) };
   });
 };

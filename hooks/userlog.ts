@@ -594,6 +594,21 @@ function itemsIn(messages: readonly Message[], base: number): Item[] {
 /** Whether the person has answered in a question dialog among `messages`, be that answer in the record or not. */
 export const isAnsweredInDialog = (messages: readonly Message[]): boolean => itemsIn(messages, 0).some(i => i.isDialog);
 
+/** The ids of those in `own` whose row the host never named, and that `messages` have by what they read: each message for one of them. */
+export function readIn(own: readonly Entry[], messages: readonly Message[]): ReadonlySet<string> {
+  const known = new Set(own.map(e => e.id));
+  const free = new Map<string, number>();
+  for (const item of itemsIn(messages, 0)) {
+    if (!known.has(item.id)) for (const sum of new Set(item.readings.map(r => r.sum))) free.set(sum, (free.get(sum) || 0) + 1);
+  }
+  return new Set(own.filter(e => {
+    const sum = e.given || e.sum;
+    const left = e.isUnplaced ? free.get(sum) || 0 : 0;
+    if (left) free.set(sum, left - 1);
+    return left > 0;
+  }).map(e => e.id));
+}
+
 /**
  * The record joined with the transcript. The record says which messages are the person's: the transcript has notices and
  * other agents' messages in the same role, and lacks what was typed while a turn was running. The transcript gives the
@@ -823,7 +838,9 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
     const text = body(e);
     if (words <= spoke) return isShortReply(text) ? { ...rest, isDecided: true } : rest;
     // An empty `to` says that nobody knew what the message answered: it is given nothing later either.
-    return to !== undefined || isDecided || !text || !isShortReply(text) || closed(words) ? e : { ...rest, to: endSaid(messages[words]) };
+    if (to !== undefined || isDecided || !text || !isShortReply(text)) return e;
+    // The log that closes the agent's words is there until the next compaction, and the words can be there longer.
+    return closed(words) ? { ...e, isDecided: true } : { ...rest, to: endSaid(messages[words]) };
   };
 
   const out: Joined = { own: [], gone, lost: log.lost, speakers: new Map(), places: new Map(), unseen: [], hosts, awaited };
@@ -1286,8 +1303,11 @@ export function render(
   const sent = typeof late === "number" ? new Set(Array.from({ length: late }, (_, k) => texts.length - 1 - k)) : late;
   const numbers = numbersOf(texts, gone);
   const places = new Map(numbers.map((n, i) => [n, i]));
-  // The number that a message of this log has in the card, which was written without the ones that came in since.
-  const inTheCard = (n: number) => n - [...sent].filter(i => i < places.get(n)!).length;
+  // The number that a message of this log has in the card, which was written without the ones that came in since: so many
+  // of those stand before each place.
+  let since = 0;
+  const sentBefore = texts.map((_, i) => (sent.has(i) ? since++ : since));
+  const inTheCard = (n: number) => n - sentBefore[places.get(n)!]!;
   const isSent = (n: number) => sent.has(places.get(n)!);
   const cardOf = (i: number) => (inCard.has(i) ? card : "");
   // One that another hook changed is given as it was typed: below it reads otherwise.
