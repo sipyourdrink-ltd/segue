@@ -9,9 +9,12 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -825,6 +828,31 @@ class Runner(Client):
             shutil.rmtree(self.tmp + "/store")
             shutil.rmtree(self.tmp + "/home")
 
+    def test_half_a_line_before_a_boundary_does_not_excuse_what_is_missing_behind_it(self):
+        half = '{"type":"system","subtype":"pr'
+        said = json.dumps({"type": "user", "message": {"content": "hello"}})
+        progress = json.dumps({"type": "system", "subtype": "progress"})
+        # What the call leaves at the end of the transcript, the summary never written, and whether that boundary is excused.
+        for name, at, tail, excused in (("new", "compact-1", [half, "B"], False), ("native", "compact-1", [half, half, "B", progress], False),
+                                        ("new", "compact-2", [half, "B"], False), ("new", "compact-1", [half, "B", half], True),
+                                        ("native", "compact-2", [half, "B", half, progress], True),
+                                        ("new", "compact-1", ["B", half, said], False)):
+            lane = self.lane()
+
+            def cut(label, turn):
+                if label != at:
+                    return turn
+                f = lane.project() / f"{turn['session']}.jsonl"
+                *earlier, boundary, _ = f.read_text().splitlines()
+                f.write_text("".join(x + "\n" for x in earlier + [boundary if x == "B" else x for x in tail]))
+                return turn | {"end": "limit", "why": "timeout", "boundary": None, "debug": HOOKS.format("segue") if name == "new" else ""}
+            lane.script = cut
+            rec = lane.arm(name, 1, self.setup)
+            self.assertEqual((rec["valid"], rec["why"].split(":")[0]), (excused, "" if excused else at), (name, at, tail))
+            self.assertEqual(rec["failed"], f"{at}: timeout")
+            shutil.rmtree(self.tmp + "/store")
+            shutil.rmtree(self.tmp + "/home")
+
     def test_a_partial_row_is_left_out_with_or_without_its_line_feed(self):
         for extra in ('{"type":"us\n', '{"type":"us\n\n'):
             lane = self.lane()
@@ -1447,6 +1475,59 @@ class WholeRun(Client):
         self.assertEqual(Simulated.calls, [])
         self.assertTrue((seed / "setup.json").exists())
 
+    def test_a_signal_while_the_work_is_moved_back_does_not_leave_it_half_way(self):
+        def not_taken(*_):
+            raise SystemExit("the signal got through")
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, not_taken))
+        real = Simulated.restore
+
+        def signalled(lane):
+            signal.raise_signal(signal.SIGTERM)
+            real(lane)
+        with mock.patch.object(Simulated, "restore", signalled):
+            rows = self.main()
+        self.assertEqual(len(rows), 3)
+        self.assertTrue((Path(self.args.out) / "s01/setup.json").exists())
+        self.assertIs(signal.getsignal(signal.SIGTERM), not_taken)
+
+    def test_a_stop_while_the_finished_work_is_put_away_brings_it_back(self):
+        self.addCleanup(runner.halted.clear)
+        self.main()
+
+        def not_taken(*_):
+            raise SystemExit("the signal got through")
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, not_taken))
+        real = Simulated.hide
+
+        def hide(lane):
+            real(lane)
+            signal.raise_signal(signal.SIGTERM)
+        with mock.patch.object(Simulated, "hide", hide), self.assertRaisesRegex(SystemExit, "stopped by SIGTERM"):
+            self.main()
+        self.assertTrue((Path(self.args.out) / "s01/setup.json").exists())
+
+    def test_a_second_signal_does_not_cut_the_way_out_short(self):
+        self.addCleanup(runner.halted.clear)
+        restored, early, main = threading.Event(), [], threading.main_thread().ident
+        real = Simulated.restore
+
+        def restore(lane):
+            restored.set()
+            real(lane)
+
+        def twice(lane, *a, **kw):
+            signal.pthread_kill(main, signal.SIGTERM)
+            runner.halted.wait(60)
+            # Long enough for the run to get to where it waits for this call.
+            time.sleep(0.3)
+            signal.pthread_kill(main, signal.SIGTERM)
+            early.append(restored.wait(1))
+            raise OSError("the client is gone")
+        with mock.patch.object(Simulated, "restore", restore), mock.patch.object(Simulated, "claude", twice), \
+                self.assertRaisesRegex(SystemExit, "stopped by SIGTERM"):
+            self.main()
+        self.assertEqual(early, [False])
+
     def test_the_results_name_the_seeds_that_were_asked_for(self):
         real = Simulated.setup
 
@@ -1550,6 +1631,128 @@ def row(seed, arm, passed=(), **more):
                 unstarted=False, again=[],
                 flags=dict(kept=0, final=14, outdated=0, invented=0, other=0, by_compactions={"5": [0, 12], "1": [0, 2]}))
     return base | more
+
+
+# A client that says it is there, then stays at work. It leaves `done` behind only if nothing stops it.
+AT_WORK = """#!{python}
+import os, sys, time
+if "--version" in sys.argv:
+    sys.exit(print("9.9.9 (Claude Code)"))
+with open({pid!r} + ".part", "w") as f:
+    f.write(str(os.getpid()))
+os.replace({pid!r} + ".part", {pid!r})
+time.sleep(60)
+open({done!r}, "w").close()
+"""
+
+
+class Stopped(Client):
+    """A run that is stopped from outside while its client is at work."""
+
+    def setUp(self):
+        super().setUp()
+        self.pid, self.done = Path(self.tmp, "pid"), Path(self.tmp, "done")
+        self.client = Path(self.tmp, "claude")
+        self.client.write_text(AT_WORK.format(python=sys.executable, pid=str(self.pid), done=str(self.done)))
+        self.client.chmod(0o755)
+        self.addCleanup(self.end_client)
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, s, signal.getsignal(s))
+
+    def end_client(self):
+        if self.pid.exists() and not self.done.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(self.pid.read_text()), signal.SIGKILL)
+
+    def alive(self):
+        try:
+            os.kill(int(self.pid.read_text()), 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def seeded(self):
+        """A store with a finished setup and one finished run, so that the next call of the client is the second arm's."""
+        self.args.claude = str(self.client)
+        lane = runner.Lane(self.args, 1)
+        lane.sc.build(lane.base)
+        setup = dict(session="setup", cost=0.1, models=usage(1), context=100, cli="9.9.9", markers={"token": True},
+                     builtins=["core@builtin"], config=lane.config())
+        (lane.kept / "setup.json").write_text(json.dumps(setup))
+        finished_run = lane.kept / "runs/full-1/record.json"
+        finished_run.parent.mkdir(parents=True)
+        finished_run.write_text(json.dumps(dict(row(1, "full"), config=lane.config("full", setup))))
+
+    def stopped_by(self, *signals, ignored=()):
+        def as_a_shell_starts_it():
+            for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(s, signal.SIG_IGN if s in ignored else signal.SIG_DFL)
+        argv = [sys.executable, "-B", str(HERE / "run.py"), "--out", self.args.out, "--store", self.args.store, "--seeds", "1", "--model",
+                "claude-test-1", "--effort", "low", "--arms", "native,full", "--claude", str(self.client),
+                "--setup-plugin", str(self.args.setup_plugin)]
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=as_a_shell_starts_it)
+        try:
+            while not self.pid.exists() and p.poll() is None:
+                time.sleep(0.02)
+            for s in signals:
+                p.send_signal(s)
+            return p.communicate(timeout=120)[1]
+        finally:
+            p.kill()
+            p.wait()
+
+    def test_a_stopped_run_leaves_no_client_at_work_and_brings_the_finished_runs_back(self):
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            self.seeded()
+            said = self.stopped_by(s)
+            self.assertEqual((said.strip(), self.alive(), self.done.exists()), (f"stopped by {s.name}", False, False))
+            self.assertEqual([str(f.relative_to(self.args.out)) for f in Path(self.args.out).glob("s*/runs/*/record.json")],
+                             ["s01/runs/full-1/record.json"], s.name)
+            self.assertEqual(list(Path(self.args.store).rglob("record.json")), [])
+            table = subprocess.run([sys.executable, "-B", str(HERE / "report.py"), self.args.out + "/results.jsonl"],
+                                   capture_output=True, text=True).stderr
+            self.assertIn(f"finished runs recorded under {self.args.out}: 1.", table)
+            for d in (self.args.out, self.args.store):
+                shutil.rmtree(d)
+            self.pid.unlink()
+
+    def test_a_signal_the_caller_turned_off_stays_off(self):
+        self.seeded()
+        said = self.stopped_by(signal.SIGHUP, signal.SIGTERM, ignored=(signal.SIGHUP,))
+        self.assertEqual(said.strip(), "stopped by SIGTERM")
+
+    def test_a_stop_reaches_the_client_that_is_typed_to_during_a_turn(self):
+        self.addCleanup(runner.halted.clear)
+        lane = runner.Lane(self.args, 1)
+        lane.dir.mkdir(parents=True)
+        lane.ws.mkdir()
+        lane.command = lambda log, prompt=None, **kw: [str(self.client)]
+        turn = []
+        t = threading.Thread(target=lambda: turn.append(lane.claude("go", lane.dir / "1", during="more")))
+        t.start()
+        while not self.pid.exists() and t.is_alive():
+            time.sleep(0.02)
+        with self.assertRaises(SystemExit):
+            runner.halt(signal.SIGTERM, None)
+        t.join(120)
+        self.assertEqual((turn[0]["end"], self.alive(), self.done.exists()), ("broken", False, False))
+
+    def test_a_client_that_starts_while_the_others_are_being_stopped_is_stopped_too(self):
+        self.addCleanup(runner.halted.clear)
+        runner.halted.set()
+        with runner.client([str(self.client)]) as p:
+            p.wait()
+        self.assertEqual((p.returncode, self.done.exists()), (-signal.SIGKILL, False))
+
+    def test_a_client_whose_output_cannot_be_read_is_not_waited_for(self):
+        lane = runner.Lane(self.args, 1)
+        lane.dir.mkdir(parents=True)
+        lane.ws.mkdir()
+        code = f"import sys, time; sys.stdout.buffer.write(b'\\xff\\n'); sys.stdout.flush(); time.sleep(20); open({str(self.done)!r}, 'w')"
+        with mock.patch.object(runner.threading, "Timer") as timer, self.assertRaises(UnicodeDecodeError):
+            lane.stream([sys.executable, "-c", code], ["go"])
+        self.assertFalse(self.done.exists())
+        timer.return_value.cancel.assert_called_once_with()
 
 
 class Report(Case):
@@ -1682,7 +1885,10 @@ class Report(Case):
         (Path(self.tmp) / "results.design.json").write_text(json.dumps({"arms": ["native", "new"], "seeds": [1, 2]}))
         said = self.stopped()
         self.assertIn("The run was interrupted: results.jsonl was not written", said)
-        self.assertIn("finished runs recorded under " + self.tmp + ": 0.", said)
+        # Nothing under --out says nothing of the store, so no number is given.
+        self.assertIn("no finished run is under " + self.tmp + ", and any that a killed run.py left in its --store folder cannot be counted here",
+                      said)
+        self.assertNotIn(": 0.", said)
         self.assertIn("run the same run.py command with the same --out", said)
         self.assertIn("asked for arms native, new and seeds 1, 2", said)
         # One record that is whole and one that was cut off: only the first is there.

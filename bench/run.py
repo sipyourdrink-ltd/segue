@@ -9,15 +9,18 @@ sent then has its record, as it would in a session it was installed for. Every a
   python3 bench/run.py --out DIR --seeds 1-3 --model claude-haiku-5-5 \\
       --arms full,native,extractive,old,new --plugin old=/path/to/0.12.1 --plugin new=. --setup-plugin .
 
-While it runs, finished work is kept in --store under a random name; it is moved back into DIR at the end.
+While it runs, finished work is kept in --store under a random name; it is moved back into DIR at the end, also when the
+run is stopped with Ctrl-C, SIGTERM or SIGHUP, which stops the clients too.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -50,12 +53,43 @@ MARKS = {
 }
 ROWS = ("user", "assistant", "attachment")
 stop = threading.Event()
+halted = threading.Event()  # stopped from outside: no client may be left at work
+clients = set()
+STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 print_lock = threading.Lock()
 
 
 def say(*a):
     with print_lock:
         print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+@contextlib.contextmanager
+def client(cmd, **kw):
+    """A started client, known to `halt` while it runs."""
+    with subprocess.Popen(cmd, **kw) as p:
+        clients.add(p)
+        try:
+            # One that started while the others were being stopped would not be found there.
+            if halted.is_set():
+                p.kill()
+            yield p
+        except BaseException:
+            p.kill()  # leaving the block waits for it
+            raise
+        finally:
+            clients.discard(p)
+
+
+def halt(number, _):
+    """A stop from outside: no further call, and no client left to go on spending. The exit runs `main`'s `finally`."""
+    for s in STOPS:  # a second signal must not interrupt the way out
+        signal.signal(s, signal.SIG_IGN)
+    stop.set()
+    halted.set()
+    for p in list(clients):
+        p.kill()
+    sys.exit(f"stopped by {signal.Signals(number).name}")
 
 
 def clean_env():
@@ -370,13 +404,14 @@ class Lane:
         """One turn. `during` is typed as soon as the agent has started a tool call."""
         t, timed_out = time.time(), False
         if during is None:
-            try:
-                p = subprocess.run(self.command(log, prompt, **kw), cwd=self.ws, env=clean_env(), stdin=subprocess.DEVNULL,
-                                   capture_output=True, text=True, timeout=900)
-                out, err = p.stdout, p.stderr
-            except subprocess.TimeoutExpired as e:
-                out, err, timed_out = (e.stdout or b""), "", True
-                out = out.decode(errors="replace") if isinstance(out, bytes) else out
+            with client(self.command(log, prompt, **kw), cwd=self.ws, env=clean_env(), stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
+                try:
+                    out, err = p.communicate(timeout=900)
+                except subprocess.TimeoutExpired as e:
+                    p.kill()
+                    out, err, timed_out = (e.stdout or b""), "", True
+                    out = out.decode(errors="replace") if isinstance(out, bytes) else out
         else:
             out, err, timed_out = self.stream(self.command(log, **kw), [prompt, during])
         Path(f"{log}.jsonl").write_text(out)
@@ -387,23 +422,25 @@ class Lane:
         def line(text):
             return json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}) + "\n"
         late = threading.Event()
-        with open(self.dir / "stream.err", "w") as err:
-            p = subprocess.Popen(cmd, cwd=self.ws, env=clean_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True)
+        with open(self.dir / "stream.err", "w") as err, client(
+                cmd, cwd=self.ws, env=clean_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True) as p:
             timer = threading.Timer(900, lambda: (late.set(), p.kill()))
             timer.start()
             waiting, out = [line(x) for x in prompts], []
-            p.stdin.write(waiting.pop(0))
-            p.stdin.flush()
-            for x in p.stdout:
-                out.append(x)
-                # A line without its end was cut off by the time limit.
-                if waiting and x.endswith("\n") and '"tool_use"' in x and (parsed(x) or {}).get("type") == "assistant":
-                    p.stdin.write(waiting.pop(0))
-                    p.stdin.flush()
-                if '"type":"result"' in x and not p.stdin.closed:
-                    p.stdin.close()
-            p.wait()
-            timer.cancel()
+            try:
+                p.stdin.write(waiting.pop(0))
+                p.stdin.flush()
+                for x in p.stdout:
+                    out.append(x)
+                    # A line without its end was cut off by the time limit.
+                    if waiting and x.endswith("\n") and '"tool_use"' in x and (parsed(x) or {}).get("type") == "assistant":
+                        p.stdin.write(waiting.pop(0))
+                        p.stdin.flush()
+                    if '"type":"result"' in x and not p.stdin.closed:
+                        p.stdin.close()
+                p.wait()
+            finally:
+                timer.cancel()  # a write to a client that is gone raises, and a timer left running holds up the exit
         return "".join(out), (self.dir / "stream.err").read_text(), late.is_set()
 
     def _written_lines(self, session):
@@ -411,9 +448,16 @@ class Lane:
         f = self.project() / f"{session}.jsonl"
         return f.read_text(errors="replace").split("\n") if f.exists() else [""]
 
-    def torn(self, session):
-        """Whether the transcript holds half a line, with or without its line feed: the client was stopped while it wrote."""
-        return any(x.strip() and parsed(x) is None for x in self._written_lines(session))
+    def torn(self, session, behind=-1):
+        """Whether the transcript holds half a line, with or without its line feed: the client was stopped while it wrote.
+        With `behind`, only one that stands after that row of `transcript` counts."""
+        whole = 0
+        for x in self._written_lines(session):
+            if parsed(x) is not None:
+                whole += 1
+            elif x.strip() and whole > behind:
+                return True
+        return False
 
     def transcript(self, session):
         """The rows that were written whole."""
@@ -616,9 +660,9 @@ class Lane:
                 if plugin and not self.hooked(r, plugin):
                     wrong = wrong or "the plugin's compaction hook is not in the debug log"
                 kind = evidence(rows, at, plugin_id(plugin)["name"] if plugin else None, r["debug"])
-                # The half line can have been the summary only where no message stands whole after the boundary. Such a
-                # boundary installed nothing that could be judged.
-                cut = torn and not any(x.get("type") in ROWS for x in rows[at + 1:])
+                # A half line can have been the summary only where it stands behind the boundary and no message stands
+                # whole there. Such a boundary installed nothing that could be judged.
+                cut = self.torn(sid, at) and not any(x.get("type") in ROWS for x in rows[at + 1:])
                 if not kind and not cut:
                     wrong = wrong or ("neither the plugin's summary nor a recorded fallback follows the boundary" if plugin
                                       else "the built-in summary is not in the transcript")
@@ -728,9 +772,15 @@ def main():
         ap.error(f"no way to tell what the plugin of {unknown} installed: only {', '.join(MARKS)} can be judged")
     a.cli = subprocess.run([a.claude, "--version"], capture_output=True, text=True, check=True).stdout.split()[0]
     lanes = [Lane(a, s) for s in seeds]
-    for lane in lanes:
-        lane.hide()
+    halted.clear()
+    # One that the caller turned off stays off: `nohup` does that with SIGHUP.
+    before = {s: signal.getsignal(s) for s in STOPS}
+    heard = [s for s in STOPS if before[s] != signal.SIG_IGN]
+    for s in heard:
+        signal.signal(s, halt)
     try:
+        for lane in lanes:
+            lane.hide()
         bad = [f for lane in lanes for f in foreign(lane)]
         if bad:
             sys.exit(f"{a.out} holds records of another configuration, use a new --out: {', '.join(bad[:8])}")
@@ -741,8 +791,12 @@ def main():
         with ThreadPoolExecutor(a.lanes) as ex:
             rows = [r for rs in ex.map(Lane.run, lanes) for r in rs]
     finally:
+        for s in heard:
+            signal.signal(s, signal.SIG_IGN)
         for lane in lanes:
             lane.restore()
+        for s in heard:
+            signal.signal(s, before[s])
     # A seed whose setup was given up on has no record: the others say that it was asked for.
     rows = [r | {"asked": seeds} for r in rows]
     put(out, "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))

@@ -105,8 +105,11 @@ def read(results):
                 continue
             why = f"{f.name} is cut off, its whole records: {len(got) - got.count(None)}"
         kept = sum(parsed(p.read_text(errors="replace")) is not None for p in f.parent.glob("s*/runs/*/record.json"))
-        stopped.append(f"The run was interrupted: {why}; finished runs recorded under {f.parent}: {kept}. To go on, run the same "
-                       "run.py command with the same --out (and --store, if one was given): finished setups and runs are reused.")
+        # None under --out does not mean none: after a kill that nothing can catch they are still in the store.
+        found = (f"finished runs recorded under {f.parent}: {kept}" if kept else
+                 f"no finished run is under {f.parent}, and any that a killed run.py left in its --store folder cannot be counted here")
+        stopped.append(f"The run was interrupted: {why}; {found}. To go on, run the same run.py command with the same --out "
+                       "(and --store, if one was given): finished setups and runs are reused.")
     return rows, designs, stopped
 
 
