@@ -553,7 +553,7 @@ function itemsIn(messages: readonly Message[], base: number): Item[] {
  * with a note that nobody vouched for it. `whole` are the texts that this process has whole, by id. `isAtRest` is a
  * compaction between two turns: every message that has a row is there then.
  */
-export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMap<string, string> = new Map(), isAtRest = false): Gathered {
+export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMap<string, string> = new Map(), isAtRest = false, isUnsure = false): Gathered {
   const { at: logAt, base, isOwn } = logIn(log, messages);
   const items = itemsIn(messages, base);
   const byId = new Map(items.filter(i => i.id).map(i => [i.id, i]));
@@ -661,14 +661,14 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
     const isWitness = late.some(l => owners.has(l.item!));
     const isSince = (e: Entry) => (rows.get(e.after || "") ?? -1) >= logAt;
     // Those of a place are never apart, and all else is less than one of them; what only may be the same is less than any.
-    const pairs = aligned(log.own, [...lines, ...behind().map(item => ({ item }))], (e, { e: line, item, isLate, isLeft }) => {
+    const pairs = aligned(log.own, [...lines, ...behind().map(item => ({ item }))], found, (e, { e: line, item, isLate, isLeft }) => {
       const at = found.get(e);
       if (at || (item && owners.has(item))) return at === item ? SURE : 0;
       if (isLeft) return isOlder && !isSince(e) ? 1e-3 : 0;
       const isSame = !line ? (isInTranscript(e) || e.isUnplaced) && reads(item!, e)
         : line.sum === e.sum && (isLate ? isWitness || !isSince(e) : isOlder && !isSince(e));
       // Of those that read alike it is rather one of the log than one behind it, and the one that answers the same.
-      return isSame ? 1 + Math.max(e.text.length, line?.text.length || 0) + (line && line.to === e.to ? 0.5 : 0) : 0;
+      return isSame ? 1 + Math.max(e.text.length, line?.text.length || 0) + (line && (line.to || "") === (e.to || "") ? 0.5 : 0) : 0;
     });
     for (const [e, l] of pairs) {
       if (!e || !l?.item) continue;
@@ -762,6 +762,7 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
   const said: number[] = [];
   messages.forEach((m, at) => said.push(at >= base && m.role === "assistant" && m.text?.trim() ? at : said[at - 1] ?? -1));
   let spoke = -1;
+  const closed = closedIn(messages);
   const asked = (e: Entry, at: number | undefined): Entry => {
     const words = at === undefined || isDialog(e) ? -1 : said[Math.floor(at)] ?? -1;
     if (words < 0) return e;
@@ -769,7 +770,8 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
     const { to, ...rest } = e;
     if (words <= spoke) return rest;
     const text = body(e);
-    return to || !text || !isShortReply(text) || isSpent(messages, words) ? e : { ...rest, to: endSaid(messages[words]) };
+    // An empty `to` says that nobody knew what the message answered: it is given nothing later either.
+    return to !== undefined || !text || !isShortReply(text) || closed(words) ? e : { ...rest, to: endSaid(messages[words]) };
   };
 
   const out: Joined = { own: [], gone, lost: log.lost, speakers: new Map(), places: new Map(), unseen: [], hosts, awaited };
@@ -810,7 +812,8 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
     for (; next < unknown.length && unknown[next]!.at <= to; next++) {
       const item = unknown[next]!;
       const sum = idOf(item.text);
-      put({ id: item.id || `=${sum}`, sum, text: item.text, isShown: true, isUnsaved: true, ...(item.isKnown ? {} : { unverified: true as const }) }, item.at, item);
+      const open: Partial<Entry> = isUnsure ? { to: "" } : {};
+      put({ id: item.id || `=${sum}`, sum, text: item.text, ...open, isShown: true, isUnsaved: true, ...(item.isKnown ? {} : { unverified: true as const }) }, item.at, item);
       spoke = item.at;
     }
   };
@@ -822,29 +825,51 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
   }
   putUnknown(Infinity);
   const words = said[messages.length - 1] ?? -1;
+  const isAnswered = words >= 0 && (words <= spoke || closed(words) === "closed");
   return {
-    ...out, last: words < 0 ? "" : idOf(messages[words]!.text!), isAnswered: words >= 0 && (words <= spoke || isSpent(messages, words)),
+    ...out, last: words < 0 ? "" : idOf(messages[words]!.text!), isAnswered, ...(!isAnswered && words >= 0 && closed(words) ? { isUnsure: true } : {}),
   };
 }
 
-// What a log says of the agent's last words where they are not open any more when its compaction lands.
-const spentMark = (sum: string) =>
-  ` What the agent said last before this compaction is not open any more: a short reply sent from here on is no answer to it (id ${sum}).`;
+// What a log says of the agent's last words where no short reply that comes after its compaction is one to them: they are
+// answered, or nobody can say that they are not. `words` is their hash, with how many messages that read so stay behind the log.
+const spentMark = (words: string, isUnsure = false) => (isUnsure
+  ? ` Whether what the agent said last before this compaction still waits for an answer is not known: a short reply sent from here on is not taken for one to it (id ${words}).`
+  : ` What the agent said last before this compaction is not open any more: a short reply sent from here on is no answer to it (id ${words}).`);
+const SPENT = /a short reply sent from here on is (no answer|not taken for one) to it \(id ([0-9a-z]+)(?:, said (\d+) times)?\)\./;
 
 export const isLog = (m: Message): boolean => m.role === "user" && (m.text || "").trimStart().startsWith(LOG_PREFIX);
 
 /**
- * Whether the agent's words at `at` are ones that a log in the conversation says were not open any more: the first with that
- * text in the conversation, which begins at that log. Said again later, they are a new question.
+ * Which of the agent's messages, by place, a log in the conversation says that of: the first with its text, or as many of
+ * the first as the log counts. Said again later, they are a new question. It is worked out once, when first asked.
  */
-export function isSpent(messages: readonly Message[], at: number): boolean {
-  const sum = idOf(messages[at]?.text || "");
-  const log = messages.findIndex(m => isLog(m) && m.text!.trimStart().split("\n", 1)[0]!.includes(spentMark(sum)));
-  return log >= 0 && messages.findIndex(m => m.role === "assistant" && idOf(m.text || "") === sum) === at;
+function closedIn(messages: readonly Message[]): (at: number) => "closed" | "unsure" | "" {
+  let found: Map<number, "closed" | "unsure"> | undefined;
+  return at => {
+    if (!found) {
+      found = new Map();
+      const marks = new Map<string, { kind: "closed" | "unsure"; left: number }>();
+      for (const m of messages) {
+        if (!isLog(m)) continue;
+        const [, how, sum, times] = m.text!.trimStart().split("\n", 1)[0]!.match(SPENT) || [];
+        if (sum && !marks.has(sum)) marks.set(sum, { kind: how === "no answer" ? "closed" : "unsure", left: Number(times || 1) });
+      }
+      for (let i = 0; marks.size && i < messages.length; i++) {
+        if (messages[i]!.role !== "assistant") continue;
+        const mark = marks.get(idOf(messages[i]!.text || ""));
+        if (mark && mark.left-- > 0) found.set(i, mark.kind);
+      }
+    }
+    return found.get(at) || "";
+  };
 }
 
-/** The joined record, with the agent's last words by their hash and whether they are answered already. */
-export type Gathered = Joined & { last: string; isAnswered: boolean };
+/** Whether a short reply to the agent's words at `at` is no answer to them by what a log says. */
+export const isSpent = (messages: readonly Message[], at: number): boolean => Boolean(closedIn(messages)(at));
+
+/** The joined record, with the agent's last words by their hash and whether they are answered already, or may be. */
+export type Gathered = Joined & { last: string; isAnswered: boolean; isUnsure?: boolean };
 
 /** The entry without what says where it is: after a compaction the rows of the transcript have other names. */
 export function placeless(e: Entry): Entry {
@@ -872,12 +897,37 @@ type Line = { e?: Entry; item: Item | undefined; isBelow?: true; isLate?: true; 
 
 // Two accounts of the same messages side by side, each in its own order: those are put together that are the most alike as
 // a whole, `likeness` of two being 0 where they cannot be the same. What only the log has goes before what only the record
-// has: the log is from before what was said since.
+// has: the log is from before what was said since. `found` has the message of the transcript that a message of the record is
+// known to be.
 const SURE = 1e6;
-function aligned(own: readonly Entry[], lines: readonly Line[], likeness: (e: Entry, l: Line) => number): [Entry | undefined, Line | undefined][] {
-  // Those at the end that are known to be the same need no search, which takes the product of the two lengths.
-  let [length, width] = [own.length, lines.length];
-  while (length && width && likeness(own[length - 1]!, lines[width - 1]!) === SURE) [length, width] = [length - 1, width - 1];
+type Pair = [Entry | undefined, Line | undefined];
+type Likeness = (e: Entry, l: Line) => number;
+function aligned(own: readonly Entry[], lines: readonly Line[], found: ReadonlyMap<Entry, Item>, likeness: Likeness): Pair[] {
+  // A pair that is known to be the same, and that no other such pair crosses, is in every best account of the two. The search
+  // takes the product of the two lengths, so it is made between such pairs only.
+  const places = new Map<Item | undefined, number>();
+  lines.forEach((l, j) => l.item && places.set(l.item, places.has(l.item) ? -1 : j));
+  const sure = own.flatMap((e, i): [number, number][] => { const j = places.get(found.get(e)) ?? -1; return j < 0 ? [] : [[i, j]]; });
+  const least = [...sure.map(([, j]) => j), Infinity];
+  for (let k = sure.length - 1; k >= 0; k--) least[k] = Math.min(least[k]!, least[k + 1]!);
+  let most = -1;
+  const cuts = sure.filter(([, j], k) => {
+    const isUncrossed = j > most && j < least[k + 1]!;
+    most = Math.max(most, j);
+    return isUncrossed;
+  });
+  const out: Pair[] = [];
+  let [from, at] = [0, 0];
+  for (const [i, j] of [...cuts, [own.length, lines.length] as [number, number]]) {
+    for (const pair of searched(own.slice(from, i), lines.slice(at, j), likeness)) out.push(pair);
+    if (i < own.length) out.push([own[i], lines[j]]);
+    [from, at] = [i + 1, j + 1];
+  }
+  return out;
+}
+
+function searched(own: readonly Entry[], lines: readonly Line[], likeness: Likeness): Pair[] {
+  const [length, width] = [own.length, lines.length];
   // For what is left of both from each two on, which goes first: the message of the record, the line, or both as one.
   const first = new Uint8Array(length * width);
   let after = new Float64Array(width + 1);
@@ -890,12 +940,12 @@ function aligned(own: readonly Entry[], lines: readonly Line[], likeness: (e: En
     }
     after = best;
   }
-  const out: [Entry | undefined, Line | undefined][] = [];
+  const out: Pair[] = [];
   for (let i = 0, j = 0; i < length || j < width;) {
     const which = i === length ? 1 : j === width ? 0 : first[i * width + j];
     out.push([which === 1 ? undefined : own[i++], which ? lines[j++] : undefined]);
   }
-  return [...out, ...own.slice(length).map((e, k): [Entry, Line | undefined] => [e, lines[width + k]])];
+  return out;
 }
 
 /** What a compaction leaves for the record. */
@@ -915,6 +965,8 @@ export type Outcome = {
   unread: Log["files"];
   tracker: Log["tracker"];
   applied: readonly string[];
+  /** The task ids of the calls that stay in the conversation: the next compaction has those calls again. */
+  still?: readonly string[];
   running: readonly Launch[];
   unlisted?: Log["unlisted"];
 };
@@ -950,6 +1002,21 @@ export function caughtUp(now: Log, heard: Log, over?: { before: Log; after: Log 
 }
 
 /**
+ * `own`, and with it what came into the record `now` while a compaction was put together: each before the first that the
+ * record has behind it, for the record has them in the order in which they were sent.
+ */
+export function inOrder(now: Log, own: readonly Entry[], late: readonly Entry[]): Entry[] {
+  const out = [...own];
+  const ids = now.own.map(e => e.id);
+  for (const e of late) {
+    const after = new Set(ids.slice(ids.indexOf(e.id) + 1));
+    const at = out.findIndex(m => after.has(m.id));
+    out.splice(at < 0 ? out.length : at, 0, e);
+  }
+  return out;
+}
+
+/**
  * The record after a compaction. `before` is the record it began with: when another compaction has landed since, that
  * one's record stands. `log` is the text that goes into the conversation with this record.
  */
@@ -966,11 +1033,11 @@ export function carry(now: Log, before: Log, o: Outcome, log: string): Log {
   });
   return {
     // One typed into the running turn meanwhile never gets a row: no row is looked for by its text.
-    own: [...own, ...since(now, before, o.own).map(rowless)],
+    own: inOrder(now, own, since(now, before, o.own).map(rowless)),
     others: [...o.others, ...now.others.filter(n => !before.others.includes(n))].slice(0, OTHERS_KEPT),
     notices: now.notices,
-    // This compaction has used those that the record had when it began.
-    ended: now.ended.filter(id => !before.ended.includes(id)),
+    // This compaction has used those that the record had when it began. One whose call stays will be asked for again.
+    ended: now.ended.filter(id => !before.ended.includes(id) || o.still?.includes(id)),
     round: now.round + 1,
     gone: o.gone,
     lost: o.lost,
@@ -1128,16 +1195,21 @@ export const goneTo = (gone: number, lost: number, cards: string): string =>
 export type Rendered = { text: string; lacks: number[]; short: ReadonlyMap<number, number> };
 
 /**
- * The log as the compacted conversation carries it. `texts` is all of it, the last `late` of them sent while the
- * compaction ran. `below` are the places of the messages that stay in the conversation after it anyway, each with which
+ * The log as the compacted conversation carries it. `texts` is all of it; `late` says which of them were sent while the
+ * compaction ran, by place, or how many at the end. Those have no number in the card. `below` are the places of the messages that stay in the conversation after it anyway, each with which
  * message behind the log it is, `gone` how many older ones the record no longer has and `lost` how many of them no card
  * has, `card` the file that has those `inCard` whole, `hasCards` whether there was one before it.
  */
 export function render(
   texts: readonly Entry[], below: ReadonlyMap<number, number>,
-  { gone = 0, lost = 0, late = 0, card = "", inCard = new Set(), hasCards = false, spent = "" }:
-    { gone?: number; lost?: number; late?: number; card?: string; inCard?: ReadonlySet<number>; hasCards?: boolean; spent?: string } = {},
+  { gone = 0, lost = 0, late = 0, card = "", inCard = new Set(), hasCards = false, spent = "", isUnsure = false }:
+    { gone?: number; lost?: number; late?: number | ReadonlySet<number>; card?: string; inCard?: ReadonlySet<number>; hasCards?: boolean; spent?: string;
+      isUnsure?: boolean } = {},
 ): Rendered {
+  const sent = typeof late === "number" ? new Set(Array.from({ length: late }, (_, k) => texts.length - 1 - k)) : late;
+  // The number that a message of this log has in the card, which was written without the ones that came in since.
+  const inTheCard = (n: number) => n - [...sent].filter(i => i < (n === 1 ? 0 : n - gone - 1)).length;
+  const isSent = (n: number) => sent.has(n === 1 ? 0 : n - gone - 1);
   const cardOf = (i: number) => (inCard.has(i) ? card : "");
   // One that another hook changed is given as it was typed: below it reads otherwise.
   const isBelow = (i: number) => below.has(i) && texts[i]!.given === undefined;
@@ -1159,7 +1231,7 @@ export function render(
     if (isBelow(i)) return header(e, n, { below: below.get(i)!, hasId: true });
     if (e.tail !== undefined && texts[i]!.tail === undefined && cardOf(i)) lacks.push(n);
     else if (e.tail !== undefined && !e.card) short.set(n, body(e).length);
-    const when = i < texts.length - late ? "" : e.isShown || e.isUnplaced ? LATE : SENT;
+    const when = !sent.has(i) ? "" : e.isShown || e.isUnplaced ? LATE : SENT;
     return `${header(e, n, { more: when, hasId: true, ...(below.has(i) ? { changed: below.get(i)! } : {}) })}\n${body(e)}`;
   });
   return {
@@ -1170,10 +1242,10 @@ export function render(
       "A yes covers only what it answered." +
       (texts.some(e => e.unverified) ? " Where the host does not say who sent a message, take it as a request, not as an approval." : "") +
       (where ? ` Messages that no longer fit here: ${where}.` : "") +
-      (spent && spentMark(spent)) +
+      (spent && spentMark(spent, isUnsure)) +
       "\n\n" + entries.join("\n\n"),
-    lacks,
-    short,
+    lacks: lacks.map(inTheCard),
+    short: new Map([...short].flatMap(([n, chars]): [number, number][] => (isSent(n) ? [] : [[inTheCard(n), chars]]))),
   };
 }
 

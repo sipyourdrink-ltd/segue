@@ -1542,3 +1542,40 @@ test("property: reading the log back gives every message as it is there, whateve
     if (JSON.stringify(read) !== JSON.stringify(kept)) throw new Error(`seed ${seed}: ${JSON.stringify(read).slice(0, 300)}`);
   }
 });
+
+test("a message that came in during the compaction does not move the numbers by which the log sends to the card", () => {
+  const page = "keep the schema ".repeat(2000);
+  const own = [entry("Do the job."), entry("Cancel Friday.", { isShown: true }), entry(page), entry("Then stop.")];
+  const { text, lacks, short } = render(own, nowhere, { late: new Set([1]), card: "/cards/1.md", inCard: new Set([0, 2, 3]) });
+  expect(text).toContain("[2] (sent while the compaction ran; it also comes as a message of its own)\nCancel Friday.");
+  expect(text).toContain("[3] (");
+  expect([lacks, [...short]]).toEqual([[2], []]);
+});
+
+
+// Counted, not timed: a busy machine does not count differently.
+test("a join that one message without a record stands behind takes work in proportion to the conversation", () => {
+  const n = 400;
+  const own = Array.from({ length: n }, (_, i) => entry(`change ${i}`, { id: `row-${i}`, isShown: true }));
+  const before = user(`${LOG_PREFIX}\n\n[1]\nDo the job.`);
+  const rows = own.map(e => ({ ...user(e.text), handle: e.id }));
+  const Bytes = globalThis.Uint8Array;
+  let cells = 0;
+  globalThis.Uint8Array = class extends Bytes { constructor(length: number) { super(length); cells += this.length; } } as typeof Uint8Array;
+  try {
+    const joined = gather({ ...emptyLog(), own }, [user(SUMMARY_PREFIX), before, ...rows, user("unrecorded")]);
+    expect(joined.own.length).toBe(n + 2);
+  } finally {
+    globalThis.Uint8Array = Bytes;
+  }
+  expect(cells).toBeLessThan(10 * n);
+});
+
+test("questions and short replies without a record take work in proportion to the conversation", () => {
+  const n = 400;
+  let looks = 0;
+  const counted = (m: Message): Message => ({ ...m, get role() { looks += 1; return m.role; } });
+  const story = Array.from({ length: n }, (_, i) => [agent(`Shall we go on with step ${i}?`), user("yes")]).flat().map(counted);
+  expect(gather(emptyLog(), story).own.length).toBe(n);
+  expect(looks).toBeLessThan(20 * story.length);
+});

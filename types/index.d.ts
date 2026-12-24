@@ -54,8 +54,11 @@ export type SegueNotice = { id: string; text: string };
 /** A call that started a subagent, a Workflow or a background command: as much of it as names the work and says how it began. */
 export type SegueLaunch = { tool: string; tool_use_id: string; agentId?: string; input: Record<string, unknown>; text: string };
 
-/** A call of which the record has only the tool and the id it was answered with, for want of room. */
-export type SegueUnlisted = { tool: string; id: string };
+/**
+ * A call of which the record has only the tool and the id it was answered with, for want of room. `end` is the file that
+ * a Workflow run writes when it ends.
+ */
+export type SegueUnlisted = { tool: string; id: string; end?: string };
 
 /** The record of a session, kept by the engine with the conversation (`$.state`, `lasts: "transcript"`). */
 export type SegueLog = {
