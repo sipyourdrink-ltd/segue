@@ -17,20 +17,21 @@ Versions before 0.13.0 are described on the [releases page](https://github.com/s
 
 - Needs Claude Code 2.1.287 or later (was 2.1.278). `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS` is no longer needed.
 - After a manual `/compact` the agent is told that your next message comes first. After an automatic one it is told to carry on.
-- A compaction no longer waits for running subagents. Claude Code keeps them and Workflow runs going through a compaction, and they report back; the card lists those that have not ended. Codex no longer holds a compaction for them either. Its hooks changed (`SessionStart` replaces `PostCompact`, `PreToolUse` is gone), so trust them again in `/hooks`.
+- A compaction no longer waits for running subagents. Claude Code keeps them and Workflow runs going through a compaction, and they report back; the card lists those that have not ended. Codex no longer holds a compaction for them either. Its hooks changed (`SessionStart` replaces `PostCompact`, `PreToolUse` is gone), so trust them again in `/hooks`. Hooks wired by hand have to be replaced in `~/.codex/hooks.json`; the README says how.
 - A speculative compaction is no longer summarised: its card could be out of date by the time the real one ran.
 - In the transcript the summary model reads, tool output is marked as such, cannot close its block or pose as you, and is shown with its beginning and its end.
-- Secrets in the card are masked by Claude Code's own detector where there is one, then by segue's patterns, which now also cover private keys, passwords in URLs, and `*_TOKEN=` values that have a digit or at least 16 characters. A short value of letters only is left as it is.
+- Secrets in the card are masked by Claude Code's own detector where there is one, then by segue's patterns, which now also cover private keys, passwords in URLs, and the values of names that end in `token`, `api_key` or `access_key`: those of six characters or more that have a digit, and those of 16 or more. A short value of letters only is left as it is.
 - A card is a new file every time: two compactions in one second no longer overwrite each other.
 - The reply of the summary model may take 16,000 tokens instead of 8,000, so a long card is not cut off.
 
 ### Fixed
 
-- A refusal, a reply without a summary and a card, or one that names next to nothing of the conversation no longer replaces it: the built-in summary runs. 0.12.1 took every untagged reply of 200 characters or more as the summary.
+- A refusal, a reply without a summary and a card, or one that does not show that it knows the conversation no longer replaces it: the built-in summary runs. 0.12.1 took every untagged reply of 200 characters or more as the summary.
 - A reply that goes on to the card without closing `</summary>` no longer swallows it. In 0.12.1 this was the usual reason for a card without a plan.
 - Text of another session, a scheduled prompt, a skill or the application is no longer put back as your request. A message that the host does not vouch for is kept with a note.
 - The session-start script runs Python with `-I`. Before, it could import a module from the project folder, so a repository could have run code when a session with a finished Workflow run was resumed or compacted there.
 - A card pointer shipped inside a repository is no longer printed into the context.
+- With `CLAUDE_CONFIG_DIR` set, the list of the Task tools and the Workflow runs are read from there. Before, they were not found.
 
 ### Removed
 

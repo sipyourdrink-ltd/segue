@@ -46,7 +46,7 @@
     "preserveTailMessages": {
       "type": "number",
       "title": "Recent messages kept verbatim after compaction",
-      "description": "Up to this many trailing engine messages (with tool calls/results intact, capped at 40k chars) are kept verbatim by handle after the summary. 0: off.",
+      "description": "About this many of the most recent messages stay in the context as they are, up to 40,000 characters: a few more when a result among them needs its call, fewer in a short conversation. A prompt of yours at the very end always stays. 0: none.",
       "default": 4
     }
   }

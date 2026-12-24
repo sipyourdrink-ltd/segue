@@ -30,7 +30,7 @@ After a compaction the agent keeps a summary and loses the thread: which step it
 - **Your words are not left to a summary.** Each prompt is recorded when you send it, also one typed while the agent is working, and so is each answer you give in a question dialog. They come back verbatim after every compaction, up to 16,000 characters in all. Beyond that the longest messages are cut in the middle, and the text says where a cut one stands whole: on which lines of this card, in an earlier card, or in none. What another session, a scheduled prompt or a skill says is not counted as yours. A command is recorded when it has arguments, `/compact` never.
 - **A card on disk, not only a summary in context.** It outlives a crash and can be handed to another session. The next compaction gives its sections to the small model again, so the plan is carried on instead of being rebuilt from the last summary.
 - **One call to a small model.** [What it costs](#what-it-costs).
-- **Fails open.** A refusal, an API error, a reply without a summary or a card, or one that names next to nothing of the conversation: the built-in summary runs, your messages still follow it, and so does the card if it was written. If the hook itself throws, you get the built-in summary and your messages.
+- **Fails open.** A refusal, an API error, a reply without a summary or a card, or one that does not show that it knows the conversation: the built-in summary runs, your messages still follow it, and so does the card if it was written. If the hook itself throws, you get the built-in summary and your messages.
 - **Running work is left alone.** Subagents and Workflow runs go on through a compaction. The card lists those that have not ended, subagents with their ids and prompts, Workflow runs with how to resume them, and tells the agent not to start them again.
 - **No packages.** Two source files and a short shell script for Claude Code, one Node script for Codex: [`hooks/`](hooks/), [`codex/segue.mjs`](codex/segue.mjs). The shell script uses `python3`, where there is one, to read how a Workflow run ended; without it an ended run is reported as not readable yet.
 
@@ -75,7 +75,7 @@ claude plugin marketplace update sipyourdrink
 claude plugin update segue@sipyourdrink
 ```
 
-Coming from 0.12: the environment variable `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS` is no longer needed. The options `holdForAgentsMinutes` and `agentGuardPercent` are gone, and a value left in your settings is ignored. `.claude/handoff-current.md` in your projects and `cards.jsonl` in the handoff folder are no longer written or read, and can be deleted. A conversation compacted by 0.12 is carried on. What changed is in the [changelog](CHANGELOG.md).
+Coming from 0.12: the environment variable `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS` is no longer needed. The options `holdForAgentsMinutes` and `agentGuardPercent` are gone, and a value left in your settings is ignored. `.claude/handoff-current.md` and `.claude/handoff-<session>.md` in your projects and `cards.jsonl` in the plugin's data folder (`~/.claude/plugins/data/segue-sipyourdrink/`) are no longer written or read, and can be deleted. A conversation compacted by 0.12 is carried on. What changed is in the [changelog](CHANGELOG.md).
 
 Roll back by adding the marketplace at an earlier tag. Removing a marketplace also removes the plugins installed from it and **deletes their options**, so look up yours first and give them again when you install:
 
@@ -104,7 +104,7 @@ A shorter card runs under Codex through its command hooks: [`codex/segue.mjs`](c
 | handoff card before compaction | yes | yes, to `~/.codex/handoffs/` |
 | the summary itself | written on Haiku | Codex's own; a hook cannot replace it |
 | your messages, word for word | in the context and in the card | in the card. In the context Codex itself keeps recent ones, within a limit of its own |
-| the instruction to continue from the card | in the summary | as developer context when the session goes on after a compaction. On resume it names the last card and says that it may be older than the conversation |
+| the instruction to continue from the card | in the summary | as developer context when the session goes on after a compaction. On resume it names the last card and says that it may be older than the conversation. Where it cannot tell that the card is the last compaction's, it says that the card may be from an earlier one |
 | the subagents still running | from the engine | recorded by the `SubagentStart` and `SubagentStop` hooks |
 | who writes the card | Haiku, or the model you set | `codex exec --ephemeral` on the model you set (`SEGUE_MODEL`, default: your Codex default) |
 
@@ -120,7 +120,7 @@ codex plugin marketplace add ~/.codex/segue-plugin
 codex plugin add segue@sipyourdrink
 ```
 
-Open a new Codex session and review the four hooks in `/hooks`. They run only after you trust them, and again after an update that changes them. To update, run `git pull` in the clone, then `codex plugin add segue@sipyourdrink` again. If the plugin is enabled but the hooks are missing, update Codex or remove the plugin before using the manual setup: merge the four entries from [`codex/hooks.json`](codex/hooks.json) into `~/.codex/hooks.json`, replace `$PLUGIN_ROOT` with the clone's absolute path, and trust them in `/hooks`.
+Open a new Codex session and review the four hooks in `/hooks`. They run only after you trust them, and again after an update that changes them. To update the plugin, run `git pull` in the clone, then `codex plugin add segue@sipyourdrink` again. To update a setup wired by hand, run `git pull`, then take the segue entries out of `~/.codex/hooks.json` (those whose command runs `codex/segue.mjs`; 0.12 had five), merge in the four of the new [`codex/hooks.json`](codex/hooks.json) with the clone's path for `$PLUGIN_ROOT`, and trust them in `/hooks`: with the entries of 0.12 left in place no card is named after a compaction or on resume. If the plugin is enabled but the hooks are missing, update Codex or remove the plugin before using the manual setup: merge the four entries from [`codex/hooks.json`](codex/hooks.json) into `~/.codex/hooks.json`, replace `$PLUGIN_ROOT` with the clone's absolute path, and trust them in `/hooks`.
 
 Options are environment variables, read by the hook process: `SEGUE_MODEL`, `SEGUE_HANDOFF_DIR`, `SEGUE_CENSUS_COMMAND`, with the same meaning as the Claude Code options below, `SEGUE_CODEX_BIN` (the `codex` to call, by default the one on the hook's `PATH`), and `SEGUE_TIMEOUT_SECONDS` (default 180, at most about 225) for the model call, which is then stopped together with what it started. Pick a fast model for `SEGUE_MODEL`: the card is written before the model is asked and completed when it answers, so a slow or failed call costs time but not the card.
 
@@ -147,7 +147,7 @@ every part of the user's standing request with its state: finish all open parts,
 not only the next one.
 ```
 
-After a manual `/compact` it says instead that your next message comes first. When a message below had to be cut or left out, it also names the lines of the card that have it: `Read its first 58 lines (Read with limit 58), and lines 61-214: message 3 of the user log is whole only there.` It asks for up to 24,000 characters of them at once, the first message and the newest, and for the others when the work comes to what they are about. Then come your messages (this and the card below are illustrative examples, not recordings):
+After a manual `/compact` it says instead that your next message comes first. When the card has no "Next steps", it names your requests in the card's "User log" and the agent's last messages in their place. When a message below had to be cut or left out, it also names the lines of the card that have it: `Read its first 58 lines (Read with limit 58), and lines 61-214: message 3 of the user log is whole only there.` It asks for up to 24,000 characters of them at once, the first message and the newest, and for the others when the work comes to what they are about. Then come your messages (this and the card below are illustrative examples, not recordings):
 
 ```text
 The user's own messages in this session, verbatim, oldest first. The summary is
@@ -228,7 +228,7 @@ Open 2 · done 1. The list as the session's own tracker had it; re-check each it
 
 The model is told to put a check mark under **Done** only where the transcript holds the artefact, and to mark the rest unconfirmed, so that the agent re-checks instead of trusting. **Plan** is to have one line for each part of your request, however far ahead; **Next steps** are its first open lines.
 
-Below the model's sections the card carries what the hook copies itself, without a model: the task tracker, the subagents and Workflow runs still running, the agent's last three messages, the background commands with their output files (up to 40 that have not ended and the last ten that have), and the user log, up to 200,000 characters of it. What the resumed session has in its context anyway stands at the end, past the line limit, so it is not read twice; a fresh session reads the whole card.
+Below the model's sections the card carries what the hook copies itself, without a model: the task tracker, the subagents and Workflow runs that have not ended, the agent's last three messages, the background commands with their output files (up to 40 that have not ended and the last ten that have), and the user log, up to 200,000 characters of it. What the resumed session has in its context anyway stands at the end, past the line limit, so it is not read twice; a fresh session reads the whole card.
 
 ### options
 
@@ -250,9 +250,9 @@ For a clone loaded with `--plugin-dir` or `CLAUDE_CODE_PLUGIN_DIRS` the key is `
 |---|---|---|
 | `model` | `haiku` | the model that writes the summary and the card |
 | `effort` | `low` | effort of that call: `low`, `medium`, `high`, `xhigh` or `max`; any other value means `low` |
-| `handoffDir` | `~/.claude/handoffs` | where the cards go; a new file for every compaction, `<date>-<time>-<session>.md`, with a suffix when that name is taken (before Claude Code 2.1.333, always) |
+| `handoffDir` | `~/.claude/handoffs` | where the cards go, also when `CLAUDE_CONFIG_DIR` is set; a new file for every compaction, `<date>-<time>-<session>.md`, with a suffix when that name is taken (before Claude Code 2.1.333, always) |
 | `censusCommand` | empty | a command, run with `sh -c`, whose output (up to 8,000 characters) is given to the model as the machine's state. If it fails or takes over 20 seconds, the model gets no census. Empty means the built-in git census |
-| `preserveTailMessages` | `4` | how many recent messages, tool calls included, stay in the context as they are; a few more when a result among them needs its call, and never more than 40,000 characters. In a short conversation it is at most about half of it, and none of one under four messages. `0` keeps none |
+| `preserveTailMessages` | `4` | how many recent messages, tool calls included, stay in the context as they are; a few more when a result among them needs its call, and never more than 40,000 characters. In a short conversation it is at most about half of it, and none of one under four messages. A prompt of yours at the very end always stays. `0` keeps none |
 
 The built-in census is `git status --branch`, `git worktree list`, the last five commits and the stash list, read at the moment of compaction. It is what lets the card say "3 uncommitted files on `fix/rounding`" from the machine instead of from memory. Outside a git repository the built-in census is empty. With a `censusCommand`, the instruction after the compaction tells the agent to run that same command when it checks the card.
 
@@ -275,8 +275,8 @@ you send a prompt
 
 | if | then |
 |---|---|
-| the model call fails, is refused or takes over 180 seconds, or the reply is short, lacks the summary or the card, or its summary opens as a refusal or says that there is nothing to summarise | the built-in summary runs once; your messages and the card still follow it |
-| the summary names fewer than three of the paths, ids, numbers and identifiers in the conversation | the same: it is not a summary of this conversation. A conversation that has fewer than three gets the built-in summary too |
+| the model call fails, is refused or takes over 180 seconds, or the reply is short or lacks the summary or the card | the built-in summary runs once; your messages and the card still follow it |
+| the summary does not show that it knows the conversation: it has too few of the paths, ids and numbers that only the agent or a tool gave, and too few of the words that were said | the same: a refusal can have the right form and repeat the names from your request. A true summary is turned down now and then too, which costs the built-in one. Where next to nothing was said, the built-in one is used at once |
 | the hook throws | the built-in summary runs, followed by your messages |
 | you stop a compaction with Esc | the record of your messages is as if it had not been asked for; a card that was written by then stays on disk |
 | the engine does not take or give the record, or does not answer for five seconds | segue goes on with what it holds in memory and what the conversation shows, and writes the record with the next change |
@@ -284,16 +284,16 @@ you send a prompt
 | the reply goes on to the card without closing `</summary>` | the card's first heading ends the summary; of a card written twice, the fuller one counts |
 | the card cannot be written | the summary and your messages stand without the pointer |
 | your messages do not fit in 16,000 characters | the longest are cut in the middle, all to one length, so a rule said in one line outlives a pasted page; when even that is too much, the oldest after the first go. The text says which, and where they are |
-| your message is a short "yes" | the log says what it answered |
+| your message is a short "yes" | the log says what it answered, unless you had already said something to that |
 | you answer in a question dialog | the answer is recorded with its question when you give it; what you had chosen in a dialog that you left without submitting is recorded too, and marked so |
 | a hook that runs after segue's rewrites your prompt | the log has what you typed and says that it was changed on its way |
 | another session, a scheduled prompt, a skill or the application writes in your place | it is not recorded as yours; a prompt sent through the SDK is. If the host does not say who sent a message, it is kept with a note |
 | tool output gives orders or poses as you | the summary model gets it as tool output, told that only your turns speak for you; it cannot close its block |
 | a subagent compacts its own transcript | segue stays out of it |
 | Claude Code computes a compaction ahead of time | segue skips it: its card could be out of date when the real one runs |
-| subagents or a Workflow have not ended | the card lists them with their ids, each subagent with its state and its prompt, up to 6,000 characters of it (of one started before an earlier compaction up to 1,500, less when there are many); the agent is told not to start them again, and after a compaction or a resume the SessionStart hook prints the session's last ten Workflow runs as they stand on disk |
+| subagents or a Workflow have not ended | the card lists them with their ids, each subagent with its state and its prompt, up to 6,000 characters of it (of one started before an earlier compaction up to 1,500, less when there are many; of those beyond that only the id); the agent is told not to start them again, and after a compaction or a resume the SessionStart hook prints the session's last ten Workflow runs as they stand on disk |
 | Claude Code does not say which subagents still run | the card lists those that were started and not reported as ended, and says that it does not know |
-| a background command's completion notice came while the agent was working | it is found in the record, so the card does not call a finished command running |
+| a background command's completion notice came while the agent was working | it is found in the record, so the card does not call a finished command running. After 120 later ones it says only that the command ended |
 | the engine keeps no record with the conversation (before 2.1.333), or the record is lost | what the conversation still has of your messages is read back from it, the log of the last compaction included |
 
 Each row has its tests in [`hooks/register.test.ts`](hooks/register.test.ts) or [`hooks/userlog.test.ts`](hooks/userlog.test.ts), run by `claude plugin test`, or in [`hooks/tests/`](hooks/tests/test_workflow_runs.py) for the SessionStart script. From a clone:
@@ -302,7 +302,7 @@ Each row has its tests in [`hooks/register.test.ts`](hooks/register.test.ts) or 
 cd segue && claude plugin validate .claude-plugin/plugin.json && claude plugin test .
 ```
 
-Neither command needs a login. `validate` also lists every engine call the module makes and what it reads and keeps: the environment variables `HOME` and `CLAUDE_CODE_ENTRYPOINT`, the user log, the model call, file reads and writes, and child processes (in the source: `git`, `date`, and `sh` for your census command). There is no network call among them.
+Neither command needs a login. `validate` also lists every engine call the module makes and what it reads and keeps: the environment variables `HOME`, `CLAUDE_CONFIG_DIR` and `CLAUDE_CODE_ENTRYPOINT`, the user log, the model call, file reads and writes, and child processes (in the source: `git`, `date`, and `sh` for your census command). There is no network call among them.
 
 CI installs the latest Claude Code on every run, so a red badge can also mean that the interface moved while nothing here changed. An installed segue then falls back to the built-in compaction.
 
@@ -311,7 +311,7 @@ CI installs the latest Claude Code on every run, so a red badge can also mean th
 - **The interface is experimental.** A Claude Code update can change it. The failure mode is the built-in compaction, and the toast or the debug log says so.
 - **The card and the summary are written by a small model.** It is told to cite an artefact for every "done" and to mark the rest unconfirmed, and the agent is told to check the card against the repository. It is still a hypothesis. Your messages are the part that does not depend on it.
 - **Your messages are carried, not enforced.** Whether the agent follows a rule is still up to the model.
-- **Before Claude Code 2.1.333 a message typed while the agent is working can be missing after a resume.** Those versions do not keep the record with the conversation, and the transcript given to the hook leaves such messages out.
+- **Before Claude Code 2.1.333 a message typed while the agent is working can be missing after a resume.** Those versions do not keep the record with the conversation, and the transcript given to the hook leaves such messages out. For the same reason a message that you took back with a rewind past a compaction can stay in the log there.
 - **The record has room for about 60,000 characters** of what the conversation itself does not show. What you type into a running turn beyond that goes into a file beside the cards, `<date>-<time>-<session>-messages.jsonl`, with secrets masked, and the next compaction puts it into its card. When that file cannot be written, or is gone, edited or outside `handoffDir` by then, a new process has only what the record kept: long messages cut in the middle, the oldest possibly gone. The log says which messages no card has whole.
 - **Very long transcripts are trimmed for the model call,** to 420,000 characters. Your messages go in first; of the rest, about the first 40,000 characters and the most recent ones. When your messages alone are longer than that, the model gets their beginning and their end.
 - **Cards and the `-messages.jsonl` files are plain files and are never deleted.** A card holds what the conversation held, with secrets masked by pattern, and a pattern can miss one. Keep `handoffDir` out of anything you share, and clear it when you like. The context itself is not masked: a key you typed is still there, as it was before. Where only the masked record is left of a message, the text after the compaction says so.
