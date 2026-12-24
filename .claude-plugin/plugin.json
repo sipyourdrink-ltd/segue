@@ -46,7 +46,7 @@
     "preserveTailMessages": {
       "type": "number",
       "title": "Recent messages kept verbatim after compaction",
-      "description": "About this many of the most recent messages stay in the context as they are, up to 40,000 characters: a few more when a result among them needs its call, fewer in a short conversation. A prompt of yours at the very end always stays. 0: none.",
+      "description": "About this many of the most recent messages stay in the context as they are, up to 40,000 characters: a few more when a result among them needs its call, fewer in a short conversation. A prompt of yours at the very end stays as well, unless it alone is longer than that. 0: none.",
       "default": 4
     }
   }

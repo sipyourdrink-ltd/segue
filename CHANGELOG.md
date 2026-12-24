@@ -26,7 +26,8 @@ Versions before 0.13.0 are described on the [releases page](https://github.com/s
 
 ### Fixed
 
-- A refusal, a reply without a summary and a card, or one that does not show that it knows the conversation no longer replaces it: the built-in summary runs. 0.12.1 took every untagged reply of 200 characters or more as the summary.
+- A reply is checked before it replaces the conversation. Where it has no summary and card, or does not show that it knows the conversation, as a refusal does not, the built-in summary runs; the README says how often the check errs. 0.12.1 took every untagged reply of 200 characters or more as the summary.
+- A call of Claude Code that never comes back no longer holds up a prompt or a compaction for good: segue goes on without it, after about five seconds for a prompt and about 30 for a compaction.
 - A reply that goes on to the card without closing `</summary>` no longer swallows it. In 0.12.1 this was the usual reason for a card without a plan.
 - Text of another session, a scheduled prompt, a skill or the application is no longer put back as your request. A message that the host does not vouch for is kept with a note.
 - The session-start script runs Python with `-I`. Before, it could import a module from the project folder, so a repository could have run code when a session with a finished Workflow run was resumed or compacted there.
