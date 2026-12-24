@@ -22,7 +22,7 @@
     "model": {
       "type": "string",
       "title": "Summary model",
-      "description": "Model that writes the summary and the handoff card. The session's own model is not changed.",
+      "description": "Model that writes the summary and the handoff card and checks them. The session's own model is not changed.",
       "default": "haiku"
     },
     "effort": {
