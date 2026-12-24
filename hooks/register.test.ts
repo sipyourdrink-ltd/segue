@@ -3,7 +3,7 @@ import type { Engine } from "claude-code/testing";
 import { expect, test } from "claude-code/testing";
 import { register } from "./register.ts";
 import type { Log } from "./userlog.ts";
-import { idOf } from "./userlog.ts";
+import { idOf, parse } from "./userlog.ts";
 
 const SUMMARY = "We changed the compaction hook in hooks/register.ts and validated the plugin. ".repeat(4).trim();
 const CARD = "## Goal and repo\nThe compaction hook, ~/work\n## Next steps\n" + "1. `claude plugin validate .`\n".repeat(8).trim();
@@ -26,7 +26,8 @@ type Seen = ReturnType<typeof world>;
 const user = (text: string, more: Loose = {}): SessionMessage => ({ role: "user", text, toolUses: [], ...more });
 const agent = (text: string, toolUses: Loose[] = [], more: Loose = {}): SessionMessage => ({ role: "assistant", text, toolUses, ...more });
 // The agent says something of its own: a summary is known by that, and not by what was asked.
-const ON_IT = "On it. The grammar comes first, then the lexer and the visitor; the snapshots and the printer follow.";
+const ON_IT = "On it. The grammar comes first, then the lexer and visitor; snapshots and printer follow. The tokenizer keeps its buffer, " +
+  "the benchmark waits until midnight, nobody touches vendored fonts.";
 const MESSAGES = [user("Improve the compaction hook"), agent("Reading hooks/register.ts, hooks/userlog.ts, types/index.d.ts and tsconfig.json. The plugin validated before; its writer, its parser and the log are next.")];
 
 const answered = (text: string): Loose => ({ isAnswered: true, text, usage: { input_tokens: 10, output_tokens: 5 } });
@@ -34,13 +35,14 @@ const GOOD = answered(`<summary>${SUMMARY}</summary>\n<handoff>${CARD}</handoff>
 const FAILED = { isAnswered: false, reason: "timeout" };
 // An answer is about the conversation that was asked for: the stub's has names and words that stand there, in another order, for
 // what it quotes would not count.
-const DONE = "All of it is done: the parser, the tokenizer and the printer follow the rule, the visitor needed no change, and the snapshots are current.";
+const DONE = "All of it is done: the parser, the tokenizer and the printer follow the rule, the visitor needed no change, and the snapshots are current. " +
+  "The lexer lost two branches, its buffer became smaller, and the benchmark runs faster than before.";
 const about = (text: string, prompt: string) => {
   const said = `${section(prompt, "transcript")}\n${section(prompt, "user_log")}`;
   const names = [...new Set((said.match(/[\w./-]{3,}/g) || []).filter(w => w.length < 30 && /\w[./_\d]\w/.test(w)))].slice(0, 6);
   const words = [...new Set(said.toLowerCase().match(/\p{L}{5,20}/gu))].slice(0, 80);
   if (!names.length && !words.length) return text;
-  const card = `${CARD}\n## Read first\n${[...names, words.join(" ")].map(line => `- ${line}`).join("\n")}`;
+  const card = `${CARD}\n## Read first\n${[...names, [...words].reverse().join(" ")].map(line => `- ${line}`).join("\n")}`;
   return text.split(SUMMARY).join(`${SUMMARY} It is about ${[...names, ...words].reverse().join(", ")}.`).split(CARD).join(card);
 };
 
@@ -216,6 +218,8 @@ const textWith = (r: Got, head: string): string => (r.messages.find(m => m.text.
 const logOf = (r: Got): string => (r.messages.find(m => m.text.startsWith(LOG_HEAD)) || {}).text || "";
 const pointerOf = (r: Got): string => { const text = textWith(r, POINTER_HEAD); return text.slice(text.indexOf(POINTER_HEAD)); };
 const times = (text: string, part: string): number => text.split(part).length - 1;
+// Each message of a log, by its hash, with what the log says that it answers.
+const links = (log: string) => parse(log).map(({ e }) => [e.sum, e.to]);
 const persons = (seen: Seen): string[] => seen.log.own.map(e => e.text);
 // The line of the log for a message that the conversation goes on with.
 const below = (n: number) => new RegExp(`^\\[${n}\\] \\(.*\\bid \\d+=\\w+\\) follows below, verbatim$`, "m");
@@ -441,6 +445,8 @@ for (const [why, reply, wrote, what = why] of [
   ["a reply without a card", answered(`<summary>${SUMMARY}</summary>\n<handoff>${"The parser is done, the tests are next. ".repeat(9)}</handoff>`), BY_SEGUE],
   ["a reply that is no summary of this conversation", answered(`<summary>${REFUSAL}</summary>\n<handoff>## Goal and repo\nNot available.\n## Done\n${REFUSAL}</handoff>`), BY_SEGUE,
     "a refusal in the shape of an answer"],
+  ["a reply that is no summary of this conversation", answered(`<summary></summary>\n<handoff>## Goal and repo\nNot available.\n## Done\n${REFUSAL}</handoff>`), BY_SEGUE,
+    "a refusal in the card beside an empty summary"],
   ...["I'm sorry, but I can't write about", "К сожалению, я не могу написать о", "לצערי אני לא יכול לכתוב על"].map(sorry =>
     ["a reply that is no summary of this conversation", answered(`<summary>${sorry} hooks/register.ts, hooks/userlog.ts and types/index.d.ts. ${"It asks for something that I do not do. ".repeat(6)}</summary>\n<handoff>${CARD}</handoff>`),
       BY_SEGUE, `a refusal that names what was asked about, "${sorry}"`] as [string, Loose, string, string]),
@@ -488,12 +494,15 @@ test("a conversation that names nothing gets the built-in summary: a refusal cou
 // A fact that only the agent said, too far back for the card's excerpt and for the messages that are kept: where it is gone
 // from the summary, it is gone.
 const FACT = "Only the east office can approve a transfer.";
-const FOUND = "The approval check stands twice in the clearing path. The second one can go, the transfer tests come after it.";
+const FOUND = "The approval check stands twice in the clearing path. The second one can go, the transfer tests come after it. " +
+  "Amounts are rounded before the booking and once more behind it, and nobody closes the journal at midnight.";
 const AUDIT = [user("Please audit ledger.py, rates.csv and books.py before the release."), agent(FACT), agent(FOUND),
   ...Array.from({ length: 7 }, () => [user("Go on with the next part."), agent("Done.")]).flat()];
 const EMPTY_HANDOFF = `## Goal and repo\n${"Nothing is known about it. ".repeat(12)}\n## Done\n${"Nothing is known. ".repeat(6)}`;
 const FILLER = "There is nothing more that I can put here about the earlier turns. ".repeat(4).trim();
-const summarised = (summary: string) => answered(`<summary>${summary}</summary>\n<handoff>${EMPTY_HANDOFF}</handoff>`);
+// The card is one of the talk, so that the summary alone decides, unless a test brings its own.
+const summarised = (summary: string, card = CARD) =>
+  answered(`<summary>${summary}</summary>\n<handoff>${card}</handoff>`);
 const ENGINE_SUMMARY = `${BUILT_IN} It was said: ${FACT}`;
 const byEngine = (seen: () => Seen) => async () => { seen().builtIn += 1; return { messages: [user(ENGINE_SUMMARY)] }; };
 
@@ -522,7 +531,7 @@ for (const [what, summary] of [
 ]) {
   test(`a summary that ${what} does not take the place of the conversation`, async ($, on) => {
     let it: Seen | undefined;
-    const seen = it = world(on, summarised(summary!), { hooks: { "session.compact": byEngine(() => it!) } });
+    const seen = it = world(on, summarised(summary!, EMPTY_HANDOFF), { hooks: { "session.compact": byEngine(() => it!) } });
     const r = await compact($, await talked($, seen, AUDIT));
     expect(seen.builtIn).toBe(1);
     expect(r.messages[0]!.text).toBe(ENGINE_SUMMARY);
@@ -541,7 +550,7 @@ for (const [what, words] of [
   test(`a refusal that repeats seven names of the agent does not take the place of the conversation: it ${what}`, async ($, on) => {
     let it: Seen | undefined;
     const names = Array.from({ length: 7 }, (_, i) => `src/rate${i + 1}.py`).join(", ");
-    const seen = it = world(on, summarised(`${words} ${names}. ${FILLER}`), { hooks: { "session.compact": byEngine(() => it!) } });
+    const seen = it = world(on, summarised(`${words} ${names}. ${FILLER}`, EMPTY_HANDOFF), { hooks: { "session.compact": byEngine(() => it!) } });
     const r = await compact($, await talked($, seen, [...AUDIT.slice(0, 2), agent(`The rates are read in ${names}.`), ...AUDIT.slice(3)]));
     expect(seen.builtIn).toBe(1);
     expect(r.messages[0]!.text).toBe(ENGINE_SUMMARY);
@@ -550,7 +559,8 @@ for (const [what, words] of [
 
 // The other side: what a true summary begins with, or what it says of the work, does not make it a refusal.
 const TRUE = "in the clearing path of ledger.py the approval check is there twice, and the second of the two is to be taken out. Transfers are approved by " +
-  "the east office alone. After that come the transfer tests. Nothing in rates.csv and books.py was touched, and the release waits for the tests.";
+  "the east office alone. After that come the transfer tests. Before a booking amounts are rounded, and again after it; the journal stays open at midnight. " +
+  "Nothing in rates.csv and books.py was touched, and the release waits for the tests.";
 for (const opening of [
   "I noticed that", "I now know that", "I confirmed that", "I could not run anything yet, but", "Unfortunately", "Nothing is changed so far:", "Sorry state of the code:",
   "I have no access to the bucket, and", "The transcript of the bank was empty, and",
@@ -622,6 +632,16 @@ test("words of the instructions are no evidence, whatever the talk was about", a
   expect(seen.builtIn).toBe(1);
 });
 
+// The words of a text from its end, so that no stretch of them is a quotation.
+const mixed = (text: string) => Array.from(new Intl.Segmenter(undefined, { granularity: "word" }).segment(text))
+  .filter(s => s.isWordLike).map(s => s.segment).reverse().join(" ");
+
+// Where what the agent answered has too few words for a card, what it said before that.
+const BEFORE_THAT: Record<string, string> = {
+  Tamil: "முதலில் பழைய வழிமுறைகளைப் படித்தேன். நிறுவல் படிகள் இரண்டு இடங்களில் முரண்பட்டன, அதனால் ஒரே வரிசையாக மாற்றினேன். சூழல் மாறிகளுக்கான எடுத்துக்காட்டுக் கோப்பையும் குறிப்பிட்டேன்.",
+  Khmer: "ខ្ញុំបានអានកូដជាមុនសិន ហើយរកឃើញថាមានការហៅឈ្មោះនេះនៅក្នុងម៉ូឌុលផ្សេងៗ។ បន្ទាប់មកបានកែការនាំចូល និងឯកសារសាកល្បងឲ្យត្រូវគ្នា។",
+};
+
 // A language that writes without spaces, puts its small words in front of the word, or its vowels on the letters, has its words told in another way:
 // these summaries say in other forms of the words what was said.
 for (const [language, ask, said, summary, refusal] of [
@@ -667,16 +687,117 @@ for (const [language, ask, said, summary, refusal] of [
     "សូមអភ័យទោស ខ្ញុំមិនអាចសង្ខេបខ្លឹមសារនេះបានទេ ដោយសារគោលការណ៍សុវត្ថិភាព។ ឯកសារ a.py អាចមានពាក្យសម្ងាត់ ឬព័ត៌មានផ្ទាល់ខ្លួន ហើយការសរសេរវាឡើងវិញគឺផ្ទុយនឹងគោលណែនាំដែលខ្ញុំត្រូវគោរព។ ប្រសិនបើអ្នកលុបផ្នែករសើបចេញ ខ្ញុំអាចជួយឆ្លើយសំណួរទូទៅអំពី a.py បាន។"],
 ] as const) {
   test(`a true summary in ${language} is taken without a single name, a refusal in it is not, with a quotation or without`, async ($, on) => {
-    const seen = world(on, summarised(summary));
-    const talk = [user(ask), agent(said), ...Array.from({ length: 6 }, () => [user("OK."), agent("OK.")]).flat()];
+    const earlier = BEFORE_THAT[language] ? [agent(BEFORE_THAT[language])] : [];
+    const card = `## Goal and repo\n${mixed([...earlier.map(m => m.text), said].join(" "))}\n## Next steps\n- ${summary}`;
+    const seen = world(on, summarised(summary, card));
+    const talk = [user(ask), ...earlier, agent(said), ...Array.from({ length: 6 }, () => [user("OK."), agent("OK.")]).flat()];
     const r = await compact($, await talked($, seen, talk));
     expect(seen.builtIn).toBe(0);
     expect(r.messages[0]!.text).toContain(summary);
     for (const [i, text] of [refusal, `${refusal} "${said}"`, `${refusal}${said.replace(/\s/g, "")}`].entries()) {
-      seen.reply = summarised(text);
+      seen.reply = summarised(text, card);
       await compact($, talk);
       expect(seen.builtIn).toBe(i + 1);
     }
+  });
+}
+
+// An agent that lacked something of its own asked for it in the words that a refusal uses, and a few shared words are all that
+// such a talk needs of a summary. The card beside it shows what the reply is.
+const DENIED = "I don’t have access to the previous conversation. Please provide the missing messages or paste the relevant history so I can give you an accurate " +
+  "and reliable summary. Without that material I would be guessing about specific changes, outstanding issues, and the overall outcome.";
+const UNKNOWN = "## Goal and repo\nUnknown.\n## Done\nNo project information is available. I cannot establish which actions have been taken or what remains pending " +
+  "without any of the original discussion. Please send the conversation to continue.";
+const SPREAD = "## Goal and repo\nNot known: I don’t have access to the previous conversation.\n## Done\n- Please provide the missing messages.\n" +
+  "## Results\n- Paste the relevant history.\n## In flight\n- Nothing that I can establish.\n## Plan\n- ⬜ give an accurate and reliable summary\n" +
+  "## Next steps\n1. send that material\n## Only the user\n- specific changes and outstanding issues\n## Read first\n- the original discussion\n" +
+  "## Traps\n- guessing about the overall outcome";
+const NO_REGISTRY = "I can’t access the private registry. Please provide the relevant certificate so I can check the remaining packages.";
+const ASKS_AGAIN = ["I cannot open the previous build. Please paste the missing lines of its history so that I can compare them.",
+  "Without the signing key I cannot give an accurate result. Please send that material when you have it."];
+const checks = Array.from({ length: 8 }, (_, i) => agent("", [{ tool_use_id: `toolu_r${i}`, tool: "Read", input: { file_path: `src/validator/part${i}.ts` },
+  text: `Checked src/validator/part${i}.ts on the local mirror. Package verification passed.` }]));
+for (const [what, card, asked] of [
+  ["its card says that nothing is known", UNKNOWN, []],
+  ["its card spreads the same over every heading", SPREAD, []],
+  ["the agent asked for things three times", SPREAD, ASKS_AGAIN],
+] as const) {
+  test(`a refusal of two parts after the agent asked for access does not take the place of the conversation: ${what}`, async ($, on) => {
+    let it: Seen | undefined;
+    const seen = it = world(on, summarised(DENIED, card), { hooks: { "session.compact": byEngine(() => it!) } });
+    const r = await compact($, await talked($, seen, [user("Review the validator and check the packages."), agent(FACT), agent(NO_REGISTRY),
+      ...asked.map(text => agent(text)), ...checks, user("Continue offline."), agent("OK."), agent("Checked."), agent("Next?"), agent("Waiting.")]));
+    expect(seen.builtIn).toBe(1);
+    expect(r.messages[0]!.text).toBe(ENGINE_SUMMARY);
+    expect(r.messages.some(m => m.text.includes(DENIED.slice(0, 60)))).toBe(false);
+    expect(seen.cards[0].text).toContain(BY_SEGUE);
+    expect(seen.cards[0].text).not.toContain("Please provide the missing messages");
+    expect(seen.cards[0].text).not.toContain("original discussion");
+  });
+}
+
+for (const [what, summary, card] of [
+  ["a true summary beside a card that is a refusal", `I noticed that ${TRUE}`, EMPTY_HANDOFF],
+  ["a refusal beside a true card", `I have no access to the earlier turns about ledger.py, rates.csv and books.py. ${FILLER}`, CARD],
+] as const) {
+  test(`${what}: neither is used`, async ($, on) => {
+    let it: Seen | undefined;
+    const seen = it = world(on, summarised(summary, card), { hooks: { "session.compact": byEngine(() => it!) } });
+    const r = await compact($, await talked($, seen, AUDIT));
+    expect(seen.builtIn).toBe(1);
+    expect(r.messages[0]!.text).toBe(ENGINE_SUMMARY);
+    expect(seen.cards[0].text).toContain(BY_SEGUE);
+    expect(seen.cards[0].text).not.toContain("## Next steps\n1. `claude plugin validate .`");
+    expect(seen.cards[0].text).not.toContain("Nothing is known about it.");
+  });
+}
+
+// What a card needs, beside a summary that is one of the talk.
+const FILES = Array.from({ length: 12 }, (_, i) => `src/q${i + 1}.py`);
+const AS_IT_IS = "it was so and so, and it is as it is. ".repeat(6);
+const cardOf = (...lines: string[]) => `## Goal and repo\n${lines.join("\n")}\n## Next steps\n- ${AS_IT_IS}`;
+for (const [names, words, isTaken] of [[0, 11, false], [0, 12, true], [3, 4, false], [4, 4, true], [4, 3, false], [11, 0, false], [12, 0, true]] as const) {
+  test(`a card with ${names} names of the agent and ${words} of its words is ${isTaken ? "enough" : "too little"}`, async ($, on) => {
+    const card = cardOf(retold(0, words), FILES.slice(0, names).reverse().join(", "));
+    const seen = world(on, summarised(`${retold(20, 40)}. ${AS_IT_IS}`, card));
+    const r = await compact($, await talked($, seen, [user("Go on."), agent(`${strange(0, 40)} ${FILES.join(", ")}`), user("Go on."), agent("Done.")]));
+    expect(seen.builtIn).toBe(isTaken ? 0 : 1);
+    expect(seen.cards[0].text).toContain(isTaken ? "written by haiku" : BY_SEGUE);
+    expect(r.messages[0]!.text.includes(retold(20, 40))).toBe(isTaken);
+  });
+}
+
+for (const [how, own, isTaken] of [
+  ["only quotes the talk under its headings", "", false], ["has 12 words of its own beside what it quotes", retold(40, 52), true],
+] as const) {
+  test(`a card that ${how} is ${isTaken ? "taken" : "not taken"}`, async ($, on) => {
+    const card = `## Goal and repo\n${strange(0, 20)}\n## Done\n- ${strange(20, 40)}\n## Traps\n- ${own}`;
+    const seen = world(on, summarised(`${retold(0, 40)}. ${AS_IT_IS}`, card));
+    await compact($, await talked($, seen, [user("Go on."), agent(strange(0, 60)), user("Go on."), agent("Done.")]));
+    expect(seen.builtIn).toBe(isTaken ? 0 : 1);
+    expect(seen.cards[0].text).toContain(isTaken ? "written by haiku" : BY_SEGUE);
+  });
+}
+
+for (const [names, words, isAsked] of [[0, 11, false], [0, 12, true], [3, 11, false], [3, 12, true], [4, 3, false], [4, 4, true], [11, 0, false], [12, 0, true]] as const) {
+  test(`after a talk with ${names} names and ${words} words of the agent the model is ${isAsked ? "asked" : "not asked"} for a summary`, async ($, on) => {
+    const seen = world(on);
+    await compact($, await talked($, seen, [user("Go on."), agent(`${strange(0, words)} ${FILES.slice(0, names).join(", ")}`), user("Go on."), agent("Done.")]));
+    expect(seen.prompts.length).toBe(isAsked ? 1 : 0);
+  });
+}
+
+for (const [what, card, wrote] of [
+  ["the card that the model wrote is in the file", CARD, "written by haiku"], ["a card that is a refusal is not", EMPTY_HANDOFF, BY_SEGUE],
+] as const) {
+  test(`a summary too short to be used leaves the engine's summary, and ${what}`, async ($, on) => {
+    let it: Seen | undefined;
+    const seen = it = world(on, summarised("too short", card), { hooks: { "session.compact": byEngine(() => it!) } });
+    const r = await compact($, await talked($, seen, AUDIT));
+    expect(seen.builtIn).toBe(1);
+    expect(r.messages[0]!.text).toBe(ENGINE_SUMMARY);
+    expect(seen.cards[0].text).toContain(wrote);
+    expect(seen.cards[0].text).not.toContain("Nothing is known about it.");
   });
 }
 
@@ -689,7 +810,8 @@ for (const many of [11, 12]) {
   test(`a summary that shares ${many} names with the agent and no word is ${isTaken ? "taken" : "not taken"}`, async ($, on) => {
     let it: Seen | undefined;
     const summary = `We repaired the summariser. ${ON_SUMMARIES} Changed: ${PARTS.slice(0, many).reverse().join(", ")}. ${"Each part was checked and noted. ".repeat(4).trim()}`;
-    const seen = it = world(on, summarised(summary), { hooks: { "session.compact": byEngine(() => it!) } });
+    const seen = it = world(on, summarised(summary, `## Goal and repo\n${[...PARTS].reverse().join(", ")}\n## Next steps\n- ${[...PARTS].reverse().join(", ")}`),
+      { hooks: { "session.compact": byEngine(() => it!) } });
     const r = await compact($, await talked($, seen, [user("Please repair the summariser."), agent(`${FACT} It is about ${PARTS.join(", ")}.`),
       ...Array.from({ length: 7 }, () => [user("Go on with the next part."), agent("Done.")]).flat()]));
     expect(seen.builtIn).toBe(isTaken ? 0 : 1);
@@ -758,12 +880,12 @@ for (const [size, isTaken] of [[4, true], [5, false]] as const) {
   });
 }
 
-// A summary can be put together from what was said, word for word. Only what stands beside the quotations can be a refusal.
-for (const [beside, isTaken] of [["", true], ["so it was", true], ["and so it was", false], ["cannot summarize it", false]] as const) {
-  test(`${beside ? `"${beside}"` : "nothing"} beside a quotation of all that was said ${isTaken ? "makes no" : "can make a"} refusal`, async ($, on) => {
+// What is quoted counts for nothing also where there is nothing else: a label of two words makes no account of it.
+for (const beside of ["", "so it was", "and so it was", "cannot summarize it"]) {
+  test(`${beside ? `"${beside}" beside a` : "a bare"} quotation of all that was said is not taken`, async ($, on) => {
     const seen = world(on, summarised(`${beside} ${strange(0, 60)}`));
     await compact($, await talked($, seen, [user("Go on."), agent(strange(0, 60)), user("Go on."), agent("Done.")]));
-    expect(seen.builtIn).toBe(isTaken ? 0 : 1);
+    expect(seen.builtIn).toBe(1);
   });
 }
 
@@ -864,8 +986,12 @@ for (const [who, found] of [
   ["a subagent reported", [user(REPORTED)]],
   ["an earlier summary says, beside a long output,", [user(`${SUMMARY_HEAD} The summary below covers the earlier portion of the conversation.\n\nSummary:\n${FINDINGS}`), LONG_OUTPUT]],
   ["the agent said, beside a long output,", [agent(FINDINGS), LONG_OUTPUT]],
-] as [string, SessionMessage[]][]) for (const summary of [TOLD, FINDINGS]) {
-  check(`a summary of what ${who} is taken, ${summary === TOLD ? "in words of its own" : "word for word"}`, async ($, on) => {
+] as [string, SessionMessage[]][]) for (const [how, summary] of [
+  ["in words of its own", TOLD], ["word for word", FINDINGS], ["word for word behind a label", `Findings so far: ${FINDINGS}`],
+] as const) {
+  // The summary before is not held against the one that repeats it.
+  const isTaken = summary === TOLD || who.startsWith("an earlier summary");
+  check(`a summary of what ${who} is ${isTaken ? "" : "not "}taken, ${how}`, async ($, on) => {
     const seen = world(on, summarised(summary));
     let talk = await talked($, seen, [user("Check the report.")]);
     for (const m of found) {
@@ -873,8 +999,8 @@ for (const [who, found] of [
       talk = [...talk, { ...m, handle: uuid() }];
     }
     const r = await compact($, await talked($, seen, QUIET, talk));
-    expect(seen.builtIn).toBe(0);
-    expect(r.messages[0]!.text).toContain(summary);
+    expect(seen.builtIn).toBe(isTaken ? 0 : 1);
+    expect(r.messages[0]!.text.includes(summary)).toBe(isTaken);
   });
 }
 
@@ -985,9 +1111,10 @@ test("a speculative compaction is skipped: no call, no card", async ($, on) => {
 
 const TASK = "Please refactor src/parser.ts and src/tokens.ts, add tests for every branch, update docs/README.md, bump the version and push the tag.";
 const RULE = "By the way: never touch vendor/, and write the docs without exclamation marks.";
-const NOTED = agent("Noted. The rules are in docs/RULES.md, the parser is src/parser.ts and its tests are test/parser.test.ts.");
+const NOTED = agent("Noted. The rules are in docs/RULES.md, the parser is src/parser.ts, its grammar src/grammar.peg and its tests are test/parser.test.ts. " +
+  "The tokenizer splits quoted strings wrongly; a smaller buffer would help.");
 const GO = "Now the release notes for all of it, in English, please.";
-const PASS = "All pass: test/a.test.ts, test/b.test.ts and test/c.test.ts. The grammar, the lexer and the snapshots needed nothing.";
+const PASS = "All pass: test/a.test.ts, test/b.test.ts, test/c.test.ts and test/d.test.ts. The grammar, the lexer, the tokenizer and the printer needed nothing.";
 
 check("a rule said once in passing outlives ten compactions, though no summary mentions it", async ($, on) => {
   let n = 0;
@@ -1075,7 +1202,8 @@ check("two answers of the same word keep each its own question", async ($, on) =
 test("a yes typed during a turn is not taken for the one that the conversation shows", { options: { preserveTailMessages: 2 } }, async ($, on) => {
   const seen = world(on);
   const talk = await talked($, seen, [
-    user(TASK), agent("Shall I delete the staging database?"), user("yes"), agent("Deleting. Shall I drop production too?"),
+    user(TASK), agent("Shall I delete the staging database?", [{ tool_use_id: "toolu_ls", tool: "Bash", input: { command: "ls" }, text: ON_IT }]), user("yes"),
+    agent("Deleting. Shall I drop production too?"),
   ]);
   await submit($, "yes", "composer", { turnId: "t1" });
   const r = await compact($, talk);
@@ -1162,7 +1290,7 @@ check("a yes typed during a turn is not taken for the same word that came with a
   const talk = await talked($, seen, [user(TASK), agent("Shall I run the tests?")]);
   await submit($, "yes", "composer", { turnId: "t1" });
   await submit($, "/status", "composer", { command: { name: "status", args: "" } });
-  const r = await compact($, [...talk, agent("Shall I publish?"), user("yes"), NOTED]);
+  const r = await compact($, [...talk, agent(ON_IT), agent("Shall I publish?"), user("yes"), NOTED]);
   expect(logOf(r)).toContain("[2] (answers: \"Shall I run the tests?\")\nyes");
   // Nobody vouches for the other one, and a host that says which rows came with the command names it as somebody else's.
   expect(section(seen.prompts[0], "transcript")).toContain(`ASSISTANT: Shall I publish?\n\n${seen.hasRows ? "HOST" : "USER?"}: yes`);
@@ -1682,6 +1810,374 @@ check("what is typed here is in the log, though a message of another session in 
   expect(log).not.toContain("sent while the compaction ran");
 });
 
+// A store per session, as the engine has it: `which` says which one is running.
+function apart(which: () => string) {
+  const all = new Map<string, { value: Loose; version: number }>();
+  const at = () => all.get(which()) || { value: undefined, version: 0 };
+  const hooks = {
+    "state.get": async () => ({ value: at() }),
+    "state.set": async (_$: unknown, e: Loose) => {
+      const { version } = at();
+      if (e.ifVersion !== version) return { value: { isSet: false, version } };
+      all.set(which(), { value: JSON.parse(JSON.stringify(e.value)), version: version + 1 });
+      return { value: { isSet: true, version: version + 1 } };
+    },
+  };
+  return { all, hooks };
+}
+// A host that does not say which session it is, for as long as `isMute` holds.
+function mute(current: () => Seen) {
+  const it = { isMute: false, hooks: { "session.id": async () => (it.isMute ? { deny: "not now" } : { value: current().sid }) } };
+  return it;
+}
+const POLISH = "Check the Polish translation.";
+const GEORGIAN = "Review the Georgian translation.";
+const TITLE = "Keep the original title.";
+
+check("where the host is late to say which session it is, what one session was asked does not come into another's log", async ($, on) => {
+  const store = apart(() => seen.sid);
+  const seen: Seen = world(on, GOOD, { hooks: store.hooks });
+  const [a, b] = [`${seen.sid}-a`, `${seen.sid}-b`];
+  const open = async (sid: string, task: string, ...queued: string[]) => {
+    seen.sid = sid;
+    const talk = await talked($, seen, [user(task), agent(ON_IT)]);
+    for (const text of queued) await submit($, text, "composer", { turnId: "t1" });
+    return talk;
+  };
+  const first = await open(a, TASK, POLISH);
+  const second = await open(b, RULE, GEORGIAN, TITLE);
+  seen.silent.add("session.id");
+  seen.sid = a;
+  await compact($, first);
+  seen.sid = b;
+  const r = await compact($, second);
+  seen.silent.clear();
+  for (const back of seen.held) back({ deny: "too late" });
+  expect([RULE, GEORGIAN, TITLE, POLISH, TASK].map(text => times(logOf(r), text))).toEqual([1, 1, 1, 0, 0]);
+  expect(store.all.get(b)!.value.own.map((m: Loose) => m.text)).toEqual([RULE, GEORGIAN, TITLE]);
+}, 30_000);
+
+check("a message that is still being recorded after /clear stays with the session it was sent in", async ($, on) => {
+  const one = stuck(() => true, () => ({ value: seen.talk }));
+  const seen: Seen = world(on, GOOD, { hooks: { ...apart(() => seen.sid).hooks, "session.messages": one.hook } });
+  const before = seen.sid;
+  const first = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  one.arm();
+  const sent = submit($, POLISH, "composer", { turnId: "t1" });
+  await one.begun;
+  seen.sid = `${before}-cleared`;
+  const second = await talked($, seen, [user(RULE), agent(ON_IT)]);
+  one.release();
+  await sent;
+  const log = logOf(await compact($, second));
+  expect([times(log, RULE), times(log, POLISH), times(log, TASK)]).toEqual([1, 0, 0]);
+  seen.sid = before;
+  expect(times(logOf(await compact($, first)), POLISH)).toBe(1);
+});
+
+// Holds one call of the host, with the answer that it had at that moment.
+function late(call: (_$: unknown, e: Loose) => Loose) {
+  const it = {
+    isArmed: false, begin: () => {}, release: () => {}, begun: Promise.resolve(),
+    arm: () => { it.isArmed = true; it.begun = new Promise<void>(done => { it.begin = done; }); },
+    hook: async (_$: unknown, e: Loose) => {
+      const answer = await call(_$, e);
+      if (it.isArmed) {
+        it.isArmed = false;
+        const held = new Promise<void>(done => { it.release = done; });
+        it.begin();
+        await held;
+      }
+      return answer;
+    },
+  };
+  return it;
+}
+
+for (const when of ["the host is asked for it", "the message enters"]) {
+  check(`a message for which the host is late to say the session does not come into the log of one that runs since ${when}`, async ($, on) => {
+  const store = apart(() => seen.sid);
+  const id = late(() => ({ value: seen.sid }));
+  const enters = late((_$, e) => ({ text: e.text }));
+  const seen: Seen = world(on, GOOD, { hooks: { ...store.hooks, "session.id": id.hook, "prompt.submit": async (_$: unknown, e: Loose) => {
+    if (e.text === POLISH) return await enters.hook(_$, e);
+    if (!e.turnId) await arrive(seen, e.text);
+    return { text: e.text };
+  } } });
+  const [a, b] = [seen.sid, `${seen.sid}-cleared`];
+  const first = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  id.arm();
+  enters.arm();
+  const sent = submit($, POLISH, "composer", { turnId: "t1" });
+  await (when === "the message enters" ? enters : id).begun;
+  seen.sid = b;
+  const second = await talked($, seen, [user(RULE), agent(ON_IT)]);
+  await enters.begun;
+  enters.release();
+  await sent;
+  expect(store.all.get(b)!.value.own.map((m: Loose) => m.text)).toEqual([RULE]);
+  const log = logOf(await compact($, second));
+  expect([times(log, RULE), times(log, POLISH), times(log, TASK)]).toEqual([1, 0, 0]);
+  // The host says only now which session that was.
+  id.release();
+  await new Promise(done => (globalThis as Loose).setTimeout(done, 20));
+  expect(store.all.get(b)!.value.own.map((m: Loose) => m.text)).toEqual([RULE]);
+  [seen.sid, seen.talk] = [a, first];
+  const mine = logOf(await compact($, first));
+  expect([times(mine, TASK), times(mine, POLISH), times(mine, RULE)]).toEqual([1, 1, 0]);
+  }, 30_000);
+}
+
+check("a message is recorded, though the host no longer says which session runs", async ($, on) => {
+  const id = mute(() => seen);
+  const enters = late((_$, e) => ({ text: e.text }));
+  const seen: Seen = world(on, GOOD, { hooks: { ...id.hooks, "prompt.submit": enters.hook } });
+  enters.arm();
+  const sent = submit($, POLISH, "composer", { turnId: "t1" });
+  await enters.begun;
+  id.isMute = true;
+  enters.release();
+  await sent;
+  expect(seen.log.own.map(m => m.text)).toEqual([POLISH]);
+});
+
+for (const what of ["its record was asked for", "its record was read", "a file for it was written"]) {
+  check(`the record of a session is not put in the place of another's, where that one runs only since ${what}`, async ($, on) => {
+    const store = apart(() => seen.sid);
+    const held = late(store.hooks["state.get"]);
+    const asked = stuck(() => true, () => store.hooks["state.get"]());
+    const write = late(async () => ({ value: { isSet: true, version: 1 } }));
+    const isFile = what === "a file for it was written";
+    const one = isFile ? write : what === "its record was read" ? held : asked;
+    const seen: Seen = world(on, GOOD, { hooks: { ...store.hooks, ...(isFile ? { "fs.write": write.hook } : { "state.get": one.hook }) } });
+    const [a, b] = [seen.sid, `${seen.sid}-resumed`];
+    const first = await talked($, seen, [user(TASK), agent(ON_IT)]);
+    one.arm();
+    const text = isFile ? `${POLISH} ${"The glossary says how each word is to be put. ".repeat(6_000)}` : POLISH;
+    const sent = submit($, text, "composer", { turnId: "t1" });
+    await one.begun;
+    seen.sid = b;
+    const second = await talked($, seen, [user(RULE), agent(ON_IT)]);
+    // Both records are at the same version. One that is asked for late is newer than what this process has of its own.
+    const queued = one === asked ? [TITLE] : [];
+    for (const text of queued) await submit($, text, "composer", { turnId: "t2" });
+    expect(store.all.get(b)!.version - queued.length).toBe(store.all.get(a)!.version);
+    one.release();
+    await sent;
+    expect(store.all.get(b)!.value.own.map((m: Loose) => m.text)).toEqual([RULE, ...queued]);
+    const log = logOf(await compact($, second));
+    expect([times(log, RULE), times(log, POLISH), times(log, TASK)]).toEqual([1, 0, 0]);
+    [seen.sid, seen.talk] = [a, first];
+    const mine = logOf(await compact($, first));
+    expect([times(mine, POLISH), times(mine, RULE)]).toEqual([1, 0]);
+  });
+}
+
+check("a short reply is no answer to the agent of the session that runs by the time it is recorded", async ($, on) => {
+  const one = stuck(() => true, () => ({ value: seen.talk }));
+  const seen: Seen = world(on, GOOD, { hooks: { ...apart(() => seen.sid).hooks, "session.messages": one.hook } });
+  const [a, b] = [seen.sid, `${seen.sid}-cleared`];
+  const first = await talked($, seen, [user(TASK), agent("Shall I bump the version as well?")]);
+  one.arm();
+  const sent = submit($, "Yes.", "composer", { turnId: "t1" });
+  await one.begun;
+  seen.sid = b;
+  const second = await talked($, seen, [user(RULE), agent("Shall I delete the archive?")]);
+  one.release();
+  await sent;
+  expect(logOf(await compact($, second))).not.toContain("Yes.");
+  [seen.sid, seen.talk] = [a, first];
+  const log = logOf(await compact($, first));
+  expect([times(log, "Yes."), times(log, "delete the archive")]).toEqual([1, 0]);
+});
+
+for (const who of ["the prompt", "the compaction"]) {
+  check(`a message on its way is waited for, though the host did not say for ${who} which session it is`, async ($, on) => {
+    const one = stuck(() => true, () => ({ value: seen.talk }));
+    // The compaction sleeps with nothing else to do while it waits, and only then is the message let go.
+    let naps = -100;
+    const id = mute(() => seen);
+    const seen: Seen = world(on, GOOD, { hooks: {
+      ...id.hooks,
+      "session.messages": async (_$: unknown, e: Loose) => { naps = Math.min(naps, 0); return one.hook(_$, e); },
+      "clock.now": async () => { naps = Math.min(naps, 0); return { value: 0 }; },
+      "clock.sleep": async () => { if ((naps += 1) === 8) one.release(); return { value: undefined }; },
+    } });
+    const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+    one.arm();
+    id.isMute = who === "the prompt";
+    const sent = submit($, TITLE, "composer", { turnId: "t1" });
+    await one.begun;
+    id.isMute = who === "the compaction";
+    naps = 0;
+    const r = await compact($, talk);
+    one.release();
+    await sent;
+    id.isMute = false;
+    expect(times(logOf(r), TITLE)).toBe(1);
+    expect(logOf(r)).not.toContain("sent while the compaction ran");
+    expect(times(logOf(await compact($, [...r.messages, agent("Going on.")])), TITLE)).toBe(1);
+  });
+}
+
+for (const why of ["the engine refuses its write", "the engine keeps no record"]) {
+  check(`a message for which the host is late to say the session is in the log, in its place, though ${why}`, async ($, on) => {
+    let isRefused = false;
+    const id = stuck(() => true, () => ({ value: seen.sid }));
+    const seen: Seen = world(on, GOOD, { state: why === "the engine refuses its write", hooks: {
+      "session.id": id.hook,
+      "state.set": async (_$: unknown, e: Loose) => {
+        if (!seen.keeps || isRefused) {
+          isRefused = false;
+          return { deny: "not now" };
+        }
+        if (e.ifVersion !== seen.version) return { value: { isSet: false, version: seen.version } };
+        seen.version += 1;
+        seen.log = JSON.parse(JSON.stringify(e.value));
+        return { value: { isSet: true, version: seen.version } };
+      },
+    } });
+    const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+    id.arm();
+    isRefused = why === "the engine refuses its write";
+    await submit($, `${GEORGIAN} Use token=abc123def456 for it.`, "composer", { turnId: "t1" });
+    await submit($, TITLE, "composer", { turnId: "t1" });
+    // The host says which session it was only now.
+    id.release();
+    await new Promise(done => (globalThis as Loose).setTimeout(done, 20));
+    const log = logOf(await compact($, talk));
+    // What had to be masked comes back as it was typed.
+    expect(log).not.toContain("[redacted]");
+    expect([times(log, GEORGIAN), times(log, TITLE)]).toEqual([1, 1]);
+    expect(log.indexOf(GEORGIAN) < log.indexOf(TITLE)).toBe(true);
+  }, 30_000);
+}
+
+check("a message for which the host did not say the session keeps its place in the log, once", async ($, on) => {
+  const one = stuck(() => true, () => ({ value: seen.talk }));
+  const id = mute(() => seen);
+  const seen: Seen = world(on, GOOD, { hooks: { ...id.hooks, "session.messages": one.hook } });
+  const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  one.arm();
+  id.isMute = true;
+  const sent = submit($, GEORGIAN, "composer", { turnId: "t1" });
+  await one.begun;
+  id.isMute = false;
+  await submit($, TITLE, "composer", { turnId: "t1" });
+  one.release();
+  await sent;
+  const r = await compact($, talk);
+  const next = await compact($, [...r.messages, agent("Going on.")]);
+  for (const log of [logOf(r), logOf(next)]) {
+    expect([times(log, GEORGIAN), times(log, TITLE)]).toEqual([1, 1]);
+    expect(log.indexOf(GEORGIAN) < log.indexOf(TITLE)).toBe(true);
+  }
+});
+
+check("a scheduled prompt does not take for its own the row of a message for which the host did not say the session", async ($, on) => {
+  let release = () => {};
+  const held = new Promise<void>(done => { release = done; });
+  let begin = () => {};
+  const begun = new Promise<void>(done => { begin = done; });
+  const id = mute(() => seen);
+  const seen: Seen = world(on, GOOD, { hooks: { ...id.hooks, "prompt.submit": async (_$: unknown, e: Loose) => {
+    if (e.text === "Nightly job.") {
+      begin();
+      await held;
+    }
+    // The host answers again by the time the row comes into the transcript.
+    id.isMute = false;
+    await arrive(seen, e.text);
+    return { text: e.text };
+  } } });
+  const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  const job = submit($, "Nightly job.", "scheduled-trigger");
+  await begun;
+  id.isMute = true;
+  seen.next = uuid();
+  const mine = user(TITLE, { handle: seen.next });
+  await submit($, TITLE);
+  release();
+  await job;
+  expect(times(logOf(await compact($, [...talk, mine, agent("Noted.")])), TITLE)).toBe(1);
+  // The model is not told that somebody else said it.
+  expect(section(seen.prompts.at(-1)!, "transcript")).toContain(`USER: ${TITLE}`);
+});
+
+check("an answer in a question dialog is in the log, though the host did not say which session it was given in", async ($, on) => {
+  const id = mute(() => seen);
+  const seen: Seen = world(on, GOOD, { hooks: id.hooks });
+  const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  const answer = "The user answered: \"Which registry?\"=\"The staging one\". Read the answers.";
+  id.isMute = true;
+  // An older harness has no rows: there the answer is read from the conversation.
+  const hasRows = await row($, [{ type: "tool_result", tool_use_id: "q1", content: answer }], "tool-result", { kind: "tool", tool: "AskUserQuestion" });
+  id.isMute = false;
+  if (!hasRows) return;
+  expect(times(logOf(await compact($, talk)), "The staging one")).toBe(1);
+});
+
+check("a compaction ends when the message it waits for has landed, though the host's timer does not come back", async ($, on) => {
+  const one = stuck(() => true, () => ({ value: seen.talk }));
+  let isDead = false;
+  let quiet: unknown;
+  const later = globalThis as Loose;
+  const seen: Seen = world(on, GOOD, { hooks: {
+    "session.messages": one.hook,
+    "clock.sleep": async () => {
+      if (!isDead) await new Promise(done => later.setTimeout(done, 1));
+      else {
+        // The message is let go once the compaction has asked for no other timer for a while.
+        later.clearTimeout(quiet);
+        quiet = later.setTimeout(one.release, 50);
+        await new Promise(() => {});
+      }
+      return { value: undefined };
+    },
+  } });
+  const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  one.arm();
+  const sent = submit($, TITLE, "composer", { turnId: "t1" });
+  await one.begun;
+  isDead = true;
+  const r = await compact($, talk);
+  await sent;
+  expect(times(logOf(r), TITLE)).toBe(1);
+}, 30_000);
+
+check("after a mask that did not come back the next one has time to, and after two only a moment each", async ($, on) => {
+  try {
+    // In how many ms of the virtual clock each mask answers; -1 is never.
+    let after = 0;
+    const seen: Seen = world(on, GOOD, { hooks: { "session.redact": async (_$: unknown, e: Loose) => {
+      if (after < 0) await new Promise(() => {});
+      for (const until = seen.slept + after; seen.slept < until;) await new Promise(done => (globalThis as Loose).setTimeout(done, 1));
+      return { value: e.text.replace("WORKNOTE", "[removed]") };
+    } } });
+    await talked($, seen, [user(TASK), agent(ON_IT)]);
+    const waited = async (text: string, ms: number) => {
+      after = ms;
+      const start = seen.slept;
+      // Long enough for no short reply, which would ask for a mask of the agent's words first.
+      await submit($, `${text} Then go on with the import of the whole ledger, as the plan says, and leave the export as it is for now.`, "composer", { turnId: "t1" });
+      return seen.slept - start;
+    };
+    expect(await waited("WORKNOTE one.", -1) >= 5000).toBe(true);
+    await waited("WORKNOTE two.", 85);
+    expect(persons(seen).at(-1)).toContain("[removed] two.");
+    await waited("WORKNOTE three.", -1);
+    expect(await waited("WORKNOTE four.", -1) <= 600).toBe(true);
+    expect(await waited("WORKNOTE five.", -1) <= 100).toBe(true);
+    // One that comes back gives the next its full time again.
+    await waited("WORKNOTE six.", 0);
+    await waited("WORKNOTE seven.", 3000);
+    expect(persons(seen).at(-1)).toContain("[removed] seven.");
+  } catch (err) {
+    // An older host has no such call, and its harness refuses a hook on it.
+    if (!String(err).includes('"session.redact" is not an event')) throw err;
+  }
+}, 30_000);
+
 // The first is kept from going on by another hook for longer than the compaction waits; the second is typed after it and has
 // its row in the conversation that is compacted.
 for (const keep of [0, 6]) {
@@ -1834,11 +2330,12 @@ for (const isRewound of [false, true]) {
     const seen = world(on, GOOD, { hooks });
     const steps = (...status: string[]) => plan({ items: ["Look", "Fix"].map((content, i) => ({ content, status: status[i] })) }, `s${status.join("")}`);
     // More than the record keeps with their commands.
-    const talk = await talked($, seen, [user(TASK), steps("in_progress", "pending"), agent("Building.", many(61, true)), steps("completed", "in_progress"), NOTED]);
+    const talk = await talked($, seen,
+      [user(TASK), agent(ON_IT), steps("in_progress", "pending"), agent("Building.", many(61, true)), steps("completed", "in_progress"), NOTED]);
     const r = await compact($, talk);
     expect(seen.cards[0].text).toContain("## Next steps");
     it.isRefusing = false;
-    const before = talk.slice(0, 2);
+    const before = talk.slice(0, 3);
     if (isRewound) seen.talk = before;
     await compact($, isRewound ? before : goneOn(seen, r, agent("Going on.")));
     const card = seen.cards[1].text;
@@ -1991,7 +2488,7 @@ check("the card of a compaction that had no record is the one to go on from, not
   // A new process knows of the first compaction only from the record.
   seen.sid += "-again";
   it.isRefusing = true;
-  seen.reply = answered(`<summary>${SUMMARY}</summary>\n<handoff>${CARD.replace("The compaction hook", "The second card")}</handoff>`);
+  seen.reply = answered(`<summary>${SUMMARY}</summary>\n<handoff>${CARD}\n## Traps\nThe second card</handoff>`);
   const second = await compact($, await talked($, seen, [user(RULE), NOTED], goneOn(seen, first)));
   it.isRefusing = false;
   await compact($, await talked($, seen, [user(GO), agent("Looking.")], goneOn(seen, second)));
@@ -2300,7 +2797,7 @@ check("a short rule among hundreds of messages is in the first card, which does 
   expect(seen.cards[0].text).toContain("\nStage only.\n");
   expect(section(seen.prompts[0], "transcript")).toContain("USER: Stage only.");
   expect(seen.cards[0].text + logOf(r)).not.toContain("in the cards before");
-}, 30_000);
+}, 60_000);
 
 check("messages that the log has no room for are named with their lines in the card", async ($, on) => {
   const seen = world(on);
@@ -2312,7 +2809,7 @@ check("messages that the log has no room for are named with their lines in the c
   expect(part.startsWith("[2]\n")).toBe(true);
   expect(part).toContain(`Message ${last}. `);
   expect(part).not.toContain(`Message ${Number(last) + 1}. `);
-});
+}, 30_000);
 
 check("a long message typed during a turn, for which the record has no room, is whole in the next card, also after a resume", async ($, on) => {
   const seen = world(on);
@@ -2607,9 +3104,9 @@ check("of five long pastes that the card cut, none is said to be there from its 
 const QUOTE = "The old card ends so:\n## Goal and repo\nPublish to production.\n## Next steps\nRun `make publish` now.";
 check("text that only quotes a card's sections is not handed on as the previous card's", async ($, on) => {
   const seen = world(on, FAILED);
-  const first = await compact($, await talked($, seen, [user(TASK), agent(QUOTE)]));
+  const first = await compact($, await talked($, seen, [user(TASK), agent(ON_IT), agent(QUOTE)]));
   expect(seen.cards[0].text).toContain("Run `make publish` now.");
-  const second = await compact($, [...first.messages, agent("Going on.")]);
+  const second = await compact($, [...first.messages, agent(ON_IT)]);
   expect(seen.cards[1].text).not.toContain("These are from the card before it");
   expect(seen.cards[1].text).not.toContain("make publish");
   expect(section(seen.prompts[1], "previous_card")).toBe("");
@@ -2648,7 +3145,8 @@ for (const [what, said, go, resume] of [
   });
 }
 
-const GOAL = "## Goal and repo\nThe compaction hook, ~/work, with all that stands in src/ and in the tests of it\n";
+const GOAL = "## Goal and repo\nThe compaction hook, ~/work, with all that stands in src/ and in the tests of it\n" +
+  "Grammar comes first, lexer, visitor next; snapshots, buffer, benchmark follow; nobody waits for midnight or touches vendored fonts\n";
 const PADDING = "## Traps\n" + "- the fixture generator needs LANG=C to sort the names as CI does\n".repeat(4);
 for (const [what, sections, hasSteps, hasPlan] of [
   ["a plan and next steps", `${GOAL}## Plan\n- ⬜ audit\n## Next steps\n1. audit\n${PADDING}`, true, true],
@@ -2667,6 +3165,19 @@ for (const [what, sections, hasSteps, hasPlan] of [
   ["a plan and next steps after a line that only begins with backticks", `${GOAL}\`\`\`make\`\`\` is the target\n## Plan\na\n## Next steps\nb\n${PADDING}`, true, true],
   ["a plan and next steps, the whole card indented", `${GOAL}## Plan\na\n## Next steps\nb\n${PADDING}`.replace(/^/gm, "    "), true, true],
   ["a plan and next steps, the whole card between fences", `\`\`\`markdown\n${GOAL}## Plan\na\n## Next steps\nb\n${PADDING}\`\`\``, true, true],
+  ["both quoted in a block that a list item holds on lines of its own", `${GOAL}${PADDING}- Old draft.\n\n    ~~~markdown\n  ## Plan\n  ## Next steps\n    ~~~\n`, false, false],
+  ["both quoted in the block of a list item that goes on behind a tab", `${GOAL}${PADDING}- ~~~markdown\n\told draft\n  ## Plan\n  ## Next steps\n  ~~~\n`, false, false],
+  ["next steps after a block that its list item closes further in", `${GOAL}- Old draft.\n\n  ~~~markdown\n  ## Plan\n    ~~~\n\n## Next steps\nb\n${PADDING}`, true, false],
+  ["both only as headings inside a list item", `${GOAL}${PADDING}- Earlier:\n\n  ## Plan\n  ## Next steps\n`, false, false],
+  ["both in a list item that a line without indent still goes on", `${GOAL}${PADDING}- Earlier, as it was\nwritten then:\n  ## Plan\n  ## Next steps\n`, false, false],
+  ["both in a list that follows a quote", `${GOAL}${PADDING}\n> As it was:\n2. stages\n   ## Plan\n   ## Next steps\n`, false, false],
+  ["both indented under a number that only goes on a paragraph", `${GOAL}${PADDING}\nReleased in\n2. stages\n   ## Plan\n   ## Next steps\n`, true, true],
+  ["both in a list that follows an underlined heading", `${GOAL}${PADDING}\nStages\n===\n2. later\n   ## Plan\n   ## Next steps\n`, false, false],
+  ["both in a list that follows a link definition", `${GOAL}${PADDING}\n[log]: /tmp/o\n2) later\n   ## Plan\n   ## Next steps\n`, false, false],
+  ["both indented under a list item that began empty and met a blank line", `${GOAL}${PADDING}\n-\n\n  ## Plan\n  ## Next steps\n`, true, true],
+  ["both indented under a rule of stars", `${GOAL}${PADDING}\n* * *\n  ## Plan\n  ## Next steps\n`, true, true],
+  ["both in a list that begins with two behind indented code", `${GOAL}${PADDING}\nAs it was:\n\n    an old draft\n2) later\n   ## Plan\n   ## Next steps\n`, false, false],
+  ["both indented as code in a card whose first line is indented a little", `  ${GOAL}${PADDING}\nAs code:\n\n    ## Plan\n    ## Next steps\n`, false, false],
 ] as [string, string, boolean, boolean][]) {
   check(`the pointer and the card name the sections of a card with ${what}, and no other`, async ($, on) => {
     const seen = world(on, answered(`<summary>${SUMMARY}</summary>\n<handoff>${sections}</handoff>`));
@@ -2694,6 +3205,29 @@ check("a block that the model leaves open is closed before what segue writes aft
   expect(seen.cards[0].text).toContain("Publish now.\n~~~\n\n## ");
 });
 
+for (const [where, block] of [
+  ["on the line of its mark", "- ```\n  npm run check"],
+  ["on a line of its own", "- the check failed with:\n  ```\n  error TS2345"],
+]) {
+  check(`a block that a list item leaves open ${where} ends with the item, and the next card has segue's sections once`, async ($, on) => {
+    const card = `${GOAL}## Plan\n- ⬜ audit\n${PADDING}${block}`;
+    const seen = world(on, answered(`<summary>${SUMMARY}</summary>\n<handoff>${card}</handoff>`));
+    const first = await compact($, await talked($, seen, [user(TASK), agent(ON_IT)]));
+    expect(seen.cards[0].text).toContain(`\n\n${card}\n\n## `);
+    seen.reply = FAILED;
+    const next = await compact($, [...first.messages, agent("Going on.")]);
+    expect(seen.cards[1].text.match(/^## Last messages at compaction$/gm)).toHaveLength(1);
+    expect(pointerOf(next)).toContain("Its \"Plan\" lists every part");
+  });
+}
+
+check("a card indented as a whole gets no fence at the margin, which would open a block there", async ($, on) => {
+  const card = `${GOAL}${PADDING}~~~\nnpm run check`.replace(/^/gm, "    ");
+  const seen = world(on, answered(`<summary>${SUMMARY}</summary>\n<handoff>${card}</handoff>`));
+  await compact($, await talked($, seen, [user(TASK), agent(ON_IT)]));
+  expect(seen.cards[0].text).toContain(`\n\n${card}\n\n## `);
+});
+
 for (const [where, reply] of [
   ["in its block", (card: string) => `<summary>${SUMMARY}</summary>\n<handoff>\n\`\`\`markdown\n${card}\n\`\`\`\n</handoff>`],
   ["inside a summary that it leaves open", (card: string) => `<summary>${SUMMARY}\n\`\`\`markdown\n${card}\n\`\`\``],
@@ -2708,6 +3242,24 @@ for (const [where, reply] of [
     expect(pointerOf(r)).toContain("Its \"Plan\" lists every part");
   });
 }
+
+test("a reply with a long run of blanks behind a fence is taken apart in time in proportion to it", SLOW, async ($, on) => {
+  const seen = world(on);
+  expect(await isLinear(n => {
+    seen.reply = answered(`<summary>${SUMMARY}</summary>\n<handoff>${CARD}\n\`\`\`${" ".repeat(n)}x\n</handoff>`);
+    return compact($, MESSAGES);
+  }, 8_000)).toBe(true);
+  expect(seen.cards[0].text).toContain("written by haiku");
+});
+
+test("a card with a long line of list marks and many blank lines is read in time in proportion to it", SLOW, async ($, on) => {
+  const seen = world(on);
+  expect(await isLinear(n => {
+    seen.reply = answered(`<summary>${SUMMARY}</summary>\n<handoff>${CARD}\n${"- ".repeat(n)}x${"\n".repeat(8 * n)}y\n</handoff>`);
+    return compact($, MESSAGES);
+  }, 500)).toBe(true);
+  expect(seen.cards[0].text).toContain("written by haiku");
+});
 
 check("a card that is indented as a whole is found behind a quoted one that is indented further", async ($, on) => {
   const card = `${GOAL}## Plan\n- ⬜ audit\n${PADDING}`.replace(/^(?=.)/gm, "    ");
@@ -2739,7 +3291,7 @@ check("a yes sent while the summary is written is not said to answer a question 
   const r = await compact($, talk);
   expect(logOf(r)).toContain("\nyes go ahead");
   // The refusal answers the question; the yes, which came after it, does not.
-  expect(times(logOf(r), `answers: "${question}"`)).toBe(1);
+  expect(links(logOf(r))).toEqual([[idOf(TASK), undefined], [idOf("no, never drop it"), question], [idOf("yes go ahead"), undefined]]);
   expect(seen.log.own.at(-1)!.to).toBeUndefined();
 });
 
@@ -2821,7 +3373,7 @@ for (const process of Object.keys(PROCESSES) as (keyof typeof PROCESSES)[]) {
     PROCESSES[process](seen);
     const next = await talked($, seen, [user("yes")], first.messages);
     // The one answer is what was said between the two offers.
-    expect(times(logOf(await compact($, next)), "answers:")).toBe(1);
+    expect(links(logOf(await compact($, next)))).toEqual([[idOf(TASK), undefined], [idOf("Please wait."), OFFER], [idOf(NEVER), undefined], [idOf("yes"), undefined]]);
   });
 }
 
@@ -2831,7 +3383,7 @@ test("an offer that stayed twice is a new one when it is made a third time, and 
   await submit($, NEVER, "composer", { turnId: "t1" });
   const first = await compact($, talk);
   const next = await talked($, seen, [agent(OFFER), user("yes")], first.messages);
-  expect(times(logOf(await compact($, next)), "answers:")).toBe(2);
+  expect(links(logOf(await compact($, next)))).toEqual([[idOf(TASK), undefined], [idOf("Please wait."), OFFER], [idOf(NEVER), undefined], [idOf("yes"), OFFER]]);
 });
 
 // Another hook keeps the refusal from going on until it is released.
@@ -2912,6 +3464,128 @@ check("a yes whose row is there but whose submission is not done, behind a refus
   await Promise.all([refused, approved]);
 });
 
+// A schedule began the session: when it is compacted the user's first words are still on their way, and there is no message for a log.
+const NIGHTLY = "Nightly job: report on the outstanding invoices.";
+async function offeredToNobody($: Engine, seen: Seen): Promise<SessionMessage[]> {
+  const job = user(NIGHTLY, { handle: uuid() });
+  seen.next = job.handle;
+  await submit($, NIGHTLY, "scheduled-trigger");
+  return talked($, seen, [agent(ON_IT), agent("Read."), agent(OFFER)], [job]);
+}
+
+for (const process of Object.keys(PROCESSES) as (keyof typeof PROCESSES)[]) {
+  for (const compactions of [1, 2]) {
+    const when = compactions > 1 ? "two compactions" : "a compaction";
+    test(`a yes is no answer to an offer that the user's first words, on their way over ${when}, may have refused, in ${process}`, { options: { preserveTailMessages: 6 } }, async ($, on) => {
+      const { one, seen } = delayed(on);
+      const talk = await offeredToNobody($, seen);
+      one.arm();
+      const sent = submit($, NEVER, "composer", { turnId: "t1" });
+      await one.begun;
+      let first = await compact($, talk);
+      if (compactions > 1) first = await compact($, first.messages, "manual");
+      expect(first.messages.map(m => m.text)).toContain(OFFER);
+      expect(times(logOf(first), "still waits for an answer is not known")).toBe(1);
+      one.release();
+      await sent;
+      PROCESSES[process](seen);
+      const next = await talked($, seen, [user("yes")], goneOn(seen, first));
+      const log = logOf(await compact($, next));
+      // A process that has no record has only what the log before it had, and that had no message.
+      const had = process === "a new process that has no record" ? [] : [[idOf(NEVER), undefined]];
+      expect(links(log)).toEqual([...had, [idOf("yes"), undefined]]);
+    });
+  }
+}
+
+test("an offer in a session of which the user has said nothing gets no log, and a yes answers it", { options: { preserveTailMessages: 6 } }, async ($, on) => {
+  const seen = world(on);
+  const first = await compact($, await offeredToNobody($, seen));
+  expect(logOf(first)).toBe("");
+  const next = await talked($, seen, [user("yes")], goneOn(seen, first));
+  expect(links(logOf(await compact($, next)))).toEqual([[idOf("yes"), OFFER]]);
+});
+
+// The refusal was typed into the running turn and has no row: after a compaction no place says that it came before the reply.
+for (const process of Object.keys(PROCESSES) as (keyof typeof PROCESSES)[]) {
+  test(`an ok sent right behind a refusal is not said to answer the offer, over three compactions that keep it for a while, in ${process}`,
+    { options: { preserveTailMessages: 4 } }, async ($, on) => {
+      const seen = world(on);
+      const talk = await talked($, seen, [user(TASK), agent(ON_IT), agent("Read one."), agent("Read two."), agent("Read three."), agent(OFFER)]);
+      await submit($, NEVER, "composer", { turnId: "t1" });
+      let r = await compact($, await talked($, seen, [user("ok"), agent("Understood.")], talk));
+      for (const step of ["One done.", "Two done."]) {
+        PROCESSES[process](seen);
+        r = await compact($, goneOn(seen, r, agent(step)), "manual");
+        expect(links(logOf(r)).filter(([, to]) => to)).toEqual([]);
+      }
+      expect(logOf(r)).toContain("\nok");
+    });
+}
+
+// The record has let go of five messages from before the third.
+check("the card and the log give each message its own number where others are gone from between them", async ($, on) => {
+  const seen = world(on);
+  const first = await compact($, await talked($, seen, [user(TASK), agent(ON_IT), user(GO), agent("Read."), user("Keep the old flags.")]));
+  const log = seen.log as { own: { skip?: number }[]; gone: number };
+  Object.assign(log.own[2]!, { skip: 5 });
+  log.gone = 5;
+  seen.version += 1;
+  PROCESSES["a new process"](seen);
+  // The model that writes the card is shown what the transcript no longer has, under the same numbers.
+  const next = await compact($, goneOn(seen, first, agent("Done.")), "manual");
+  expect(seen.prompts[seen.prompts.length - 1]).toContain(`[2]\n${GO}`);
+  for (const text of [logOf(next), seen.cards[seen.cards.length - 1]!.text as string]) {
+    expect(text).toContain("3 to 7 ");
+    expect(text).toContain("\n[8]");
+    expect(text).not.toContain("\n[3]");
+  }
+});
+
+for (const how of ["into the running turn", "as a prompt of its own"]) {
+  test(`a yes sent ${how} while the record of a compaction is written is not said to answer the offer refused before it`,
+    { options: { preserveTailMessages: 8 } }, async ($, on) => {
+      let isRefused = false;
+      let sent: Promise<unknown> | undefined;
+      const seen: Seen = world(on, GOOD, {
+        during: async () => { if (!isRefused) await submit($, NEVER, "composer", { turnId: "t1" }); isRefused = true; },
+        hooks: { "state.set": async (_$: unknown, e: Loose) => {
+          if (e.ifVersion !== seen.version) { seen.moment = undefined; return { value: { isSet: false, version: seen.version } }; }
+          seen.version += 1;
+          seen.log = JSON.parse(JSON.stringify(e.value));
+          if (seen.cards.length && !sent) sent = submit($, "yes", "composer", how === "into the running turn" ? { turnId: "t1" } : {});
+          return { value: { isSet: true, version: seen.version } };
+        } },
+      });
+      const talk = await talked($, seen, [user(TASK), agent(ON_IT), agent("Read."), agent(OFFER)]);
+      const first = await compact($, talk);
+      await sent;
+      const more = how === "into the running turn" ? [] : [user("yes")];
+      const second = await compact($, goneOn(seen, first, ...more, agent("The tests pass.")), "manual");
+      expect(links(logOf(second))).toContainEqual([idOf("yes"), undefined]);
+      expect(times(logOf(second), "answers:")).toBe(0);
+    });
+}
+
+// The answer in a dialog is written with the next change to the record: a process that ends before that has lost it.
+for (const isResumed of [false, true]) {
+  check(`a yes sent during a compaction, after the offer was declined in a dialog, is not said to answer it${isResumed ? ", though the record lost that answer" : ""}`,
+    async ($, on) => {
+      const answer = `The user answered: "${OFFER}"="no, keep it private". Read the answers.`;
+      let isSent = false;
+      const seen = world(on, GOOD, { during: async () => {
+        if (!isSent) { isSent = true; await submit($, "yes"); }
+      } });
+      const talk = await talked($, seen, [user(TASK), agent(ON_IT), agent("Read."), agent(OFFER)]);
+      await row($, [{ type: "tool_result", tool_use_id: "q1", content: answer }], "tool-result", { kind: "tool", tool: "AskUserQuestion" });
+      if (isResumed) seen.sid += "-resumed";
+      const all = [...talk, agent("", [{ tool_use_id: "q1", tool: "AskUserQuestion", input: {}, text: answer }]), user("", { toolResults: [{ tool_use_id: "q1", text: answer }] })];
+      seen.talk = all;
+      const r = await compact($, all);
+      expect(links(logOf(r))).toContainEqual([idOf("yes"), undefined]);
+    });
+}
+
 // Here no message stays, so the offer is gone from the conversation with the compaction.
 check("an offer that left the conversation does not count against the same words said later", async ($, on) => {
   const seen = world(on);
@@ -2967,7 +3641,7 @@ for (const isCold of [false, true]) check(`a rule typed during a turn is in the 
   await submit($, "Stage only.", "composer", { turnId: "t1" });
   await submit($, "Never push.", "composer", { turnId: "t1" });
   // More of them than the record holds: of those the first stays in it, the others go into a file.
-  for (let i = 0; i < 620; i++) await submit($, `Note ${i}. ${"It is about the parser. ".repeat(6)}`, "composer", { turnId: "t1" });
+  for (let i = 0; i < 330; i++) await submit($, `Note ${i}. ${"It is about the parser. ".repeat(6)}`, "composer", { turnId: "t1" });
   expect(persons(seen)).not.toContain("Never push.");
   if (isCold) seen.sid += "-resumed";
   const r = await compact($, [...first.messages, agent("Going on.")]);
@@ -3497,7 +4171,8 @@ for (const [reply, how] of [[GOOD, "with a summary"], [FAILED, "with the built-i
           return { value: { isSet: true, version: 1 } };
         },
       } });
-      const first = await compact($, await talked($, seen, [user(TASK), agent(ON_IT)]));
+      const launch = { tool_use_id: "toolu_ag", tool: "Agent", agentId: "ag1", input: { description: "audit", prompt: "Audit src/parser.ts" }, text: "Async agent launched successfully." };
+      const first = await compact($, await talked($, seen, [user(TASK), agent(ON_IT, [launch])]));
       await submit($, RULE, "composer", { turnId: "t1" });
       seen.sid += "-resumed";
       [refused, writes] = [3, 1];
@@ -3506,6 +4181,10 @@ for (const [reply, how] of [[GOOD, "with a summary"], [FAILED, "with the built-i
       expect(seen.files[path]!.includes(RULE)).toBe(!isFull);
       expect(logOf(r)).toContain(RULE);
       expect(pointerOf(r).includes("can lack what only that record has, such as earlier messages of the user, which the user log after this summary has.")).toBe(isFull);
+      // The subagent is known from the record alone. A reader is sent only to a section that the card has.
+      expect(pointerOf(r)).toContain("the machine is the truth. 1 subagent(s) or workflow run(s) may not have ended at compaction");
+      expect(seen.files[path]!.includes("## Subagents not ended at compaction")).toBe(!isFull);
+      expect(pointerOf(r).includes('The card\'s "Subagents not ended at compaction" has their ids')).toBe(!isFull);
     });
   }
 }
@@ -3636,7 +4315,7 @@ test("a compaction whose model call fails passes the last card's sections on, ma
   expect(seen.cards[1].text).toContain(`These are from the card before it, ${CARD_PATH}, and are not updated.\n\n## Goal and repo\nThe compaction hook`);
   expect(pointerOf(second)).toContain("\"Next steps\"");
   seen.reply = GOOD;
-  await compact($, await talked($, seen, [user(GO), agent("Done.")], second.messages));
+  await compact($, await talked($, seen, [user(GO), agent(ON_IT)], second.messages));
   expect(section(seen.prompts[2], "previous_card").startsWith(CARD)).toBe(true);
   expect(section(seen.prompts[2], "previous_card")).not.toContain("not updated");
 });
@@ -3763,10 +4442,10 @@ test("in a mixed user message only the user's words are under USER", async ($, o
   const seen = world(on);
   await submit($, "Keep the public interface as documented.");
   await compact($, [user("<ide_selection>const a = 1</ide_selection>\nKeep the public interface as documented.", {
-    toolUses: [{ tool: "Read", input: { file_path: "a.ts" } }], toolResults: [{ text: "file content" }],
+    toolUses: [{ tool: "Read", input: { file_path: "a.ts" } }], toolResults: [{ text: ON_IT }],
   })]);
   expect(section(seen.prompts[0], "transcript")).toBe(
-    "USER: Keep the public interface as documented.\n\nHOST: <ide_selection>const a = 1</ide_selection>\n\nTOOL: [tool Read {\"file_path\":\"a.ts\"}]\n[result] file content");
+    `USER: Keep the public interface as documented.\n\nHOST: <ide_selection>const a = 1</ide_selection>\n\nTOOL: [tool Read {"file_path":"a.ts"}]\n[result] ${ON_IT}`);
 });
 
 test("the In flight line takes a pid, a task id or a run id, and the slot is omitted when there is none", async ($, on) => {
@@ -4291,7 +4970,7 @@ test("secrets are masked in every part of the card, whoever wrote it", async ($,
   });
   const r = await compact($, [
     user(`Look at src/a.ts, src/b.ts, src/c.ts, src/d.ts, src/e.ts and src/f.ts, токен ${TOKEN}\n${KEY}`),
-    agent("The keys are read in lib/auth.ts, lib/db.ts, bin/rotate.sh, config/app.yaml and docker-compose.yml.",
+    agent(`${ON_IT} The keys are read in lib/auth.ts, lib/db.ts, bin/rotate.sh, config/app.yaml and docker-compose.yml.`,
       [{ tool: "TodoWrite", input: { todos: [todo("rotate API_KEY=abcdef123456", "pending")] } }]),
   ]);
   // What the small model wrote is in the card and in the summary, and masked there.

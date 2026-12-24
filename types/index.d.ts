@@ -31,6 +31,12 @@ export type SegueEntry = {
   isUnplaced?: true;
   /** No card has it yet. */
   isUnsaved?: true;
+  /** What it answers is settled, `to` or nothing: it has been through a compaction with those words. */
+  isDecided?: true;
+  /** How many of the messages that the record no longer has stood right before this one, where that is known. */
+  skip?: number;
+  /** In a file of messages: the number that the message had when the file was written. */
+  at?: number;
   /** One of the record's files has it whole. */
   isFiled?: true;
   /** Its text no longer fits here; the transcript has it. */

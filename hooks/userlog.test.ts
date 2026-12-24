@@ -2,8 +2,8 @@ import { expect, test } from "claude-code/testing";
 import type { Change, Entry, Filed, Joined, Log, Row } from "./userlog.ts";
 import {
   LOG_CHARS, LOG_PREFIX, OTHERS_KEPT, POINTER_PREFIX, STATE_CHARS, SUMMARY_PREFIX, authorOf, body, carry, caughtUp, clean, confirmed, dialogAnswers, dialogEntry, emptyLog,
-  endOf, fitted, gather, goneTo, header, idOf, noticesIn, numbered, otherOf, packed, parse, placeless, ranges, refilled, render, restored, rowId, rowOf, since, split, startOf,
-  unfiled, withEntry, withFile, withNotices, withOthers, wordsOf, undone,
+  endOf, fitted, gather, goneTo, header, idOf, inOrder, noticesIn, numbered, numbersOf, otherOf, packed, parse, placeless, ranges, refilled, render, restored,
+  rowId, rowOf, since, split, startOf, undone, unfiled, withEntry, withFile, withNotices, withOthers, wordsOf,
 } from "./userlog.ts";
 
 type Use = { tool: string; tool_use_id?: string; text?: string; isError?: boolean };
@@ -226,17 +226,18 @@ test("the indent of a message's first line is part of it, the blank lines around
 
 test("a text full of the host's tags is taken apart in time proportional to its length", SLOW, async () => {
   const block = "<command-name>/x</command-name>";
-  const inputs: [(n: number) => string, (n: number) => string][] = [
+  const inputs: [(n: number) => string, (n: number) => string, number?][] = [
     [n => "<system-reminder>\n".repeat(n), () => ""],
     [n => `</system-reminder>\n${"<system-reminder>\n".repeat(n)}`, () => ""],
     [n => "<system-reminder ".repeat(n), () => ""],
     [n => "[SYSTEM NOTIFICATION\n".repeat(n), () => ""],
+    [n => "[SYSTEM NOTIFICATION\r".repeat(n), () => "", 3_000],
     [n => block.repeat(n), n => Array(n).fill(block).join("\n")],
     [n => `${block} x `.repeat(n), () => ""],
   ];
-  for (const [text, host] of inputs) {
+  for (const [text, host, size = 20_000] of inputs) {
     expect(split(text(500)).host).toBe(host(500));
-    expect(await isLinear(n => split(text(n)), 20_000)).toBe(true);
+    expect(await isLinear(n => split(text(n)), size)).toBe(true);
   }
 });
 
@@ -1004,6 +1005,17 @@ test("taking up what a process heard meanwhile looks at each message a few times
   expect(looks(400) < 6 * looks(100)).toBe(true);
 });
 
+test("putting what came meanwhile at its places looks at each message a few times, however many there are", () => {
+  const looks = (n: number) => {
+    let count = 0;
+    const all = Array.from({ length: n }, (_, i) => Object.defineProperty(entry(`message ${i}`), "id", { enumerable: true, get: () => { count += 1; return `t-${i}`; } }));
+    const [own, late] = [0, 1].map(odd => all.filter((_, i) => i % 2 === odd));
+    expect(texts(inOrder({ ...emptyLog(), own: all }, own!, late!))).toEqual(texts(all));
+    return count;
+  };
+  expect(looks(400) < 6 * looks(100)).toBe(true);
+});
+
 const ASKED = "Shall I drop the production table?";
 const tool = () => agent("", [{ tool: "Bash", tool_use_id: `toolu_${made += 1}` }]);
 for (const [what, refuse] of [
@@ -1125,6 +1137,48 @@ test("of what the transcript lacks, the record lets go first of what a file has"
   const own = packed({ ...emptyLog(), own: [entry("Start.", { id: "s", ...more }), entry("Stage only.", { id: "r", ...more }), ...notes] }).own;
   expect(own.length < notes.length).toBe(true);
   expect(texts(own).slice(0, 2)).toEqual(["Start.", "Stage only."]);
+});
+
+// Every message of a log that is named "Note N" has the number N.
+const wrong = (text: string) => [...text.matchAll(/^\[(\d+)\][^\n]*\nNote (\d+)\./gm)].filter(m => m[1] !== m[2]).map(m => `[${m[1]}] is ${m[2]}`);
+const note = (n: number, more: Partial<Entry> = {}) => entry(`Note ${n}. ${"It is about the parser. ".repeat(6)}`, { id: `t${n}`, isUnsaved: true, ...more });
+
+test("a message keeps its number when the record lets go of others from between it and the newest, over and over", () => {
+  // Every second one is in a file: those go first, from among the others.
+  let log = packed({ ...emptyLog(), own: Array.from({ length: 620 }, (_, i) => note(i + 1, i % 2 ? { isFiled: true } : {})) });
+  expect(log.gone).toBeGreaterThan(0);
+  expect(log.own.some(e => e.id === "t4")).toBe(false);
+  expect(wrong(render(log.own, nowhere, { gone: log.gone }).text)).toEqual([]);
+  expect(render(log.own, nowhere, { gone: log.gone }).text).toMatch(/ Messages that no longer fit here: 3 to \d+, \d+, \d+, /);
+  log = packed({ ...log, own: [...log.own, ...Array.from({ length: 200 }, (_, i) => note(621 + i))] });
+  expect(numbersOf(log.own, log.gone)).toEqual(log.own.map(e => Number(e.id.slice(1))));
+});
+
+test("a message that a file gives back has its number, and those around it keep theirs", () => {
+  const rule = (n: number) => midTurn(`t${n}`, 30_000);
+  const one = fileAway(logged(midTurn("t1"), rule(2), rule(3), rule(4)));
+  // Much more comes: what the file has goes, and then a later process reads the file.
+  const log = packed({ ...one.log, own: [...one.log.own, ...Array.from({ length: 700 }, (_, i) => note(5 + i))] });
+  expect(log.own.some(e => e.id === "t3")).toBe(false);
+  const back = refilled(log, one.file!);
+  expect(back.own.some(e => e.id === "t3")).toBe(true);
+  expect(numbersOf(back.own, back.gone)).toEqual(back.own.map(e => Number(e.id.slice(1))));
+  expect(back.gone).toBe(704 - back.own.length);
+});
+
+test("a name that nothing has the words of any more goes, and those behind it keep their numbers", () => {
+  const own = [entry("Note 1.", { id: "a" }), entry("Note 2.", { id: "b" }), entry("", { id: "c", isGone: true }), entry("Note 4.", { id: "d" })];
+  const out = gather({ ...emptyLog(), own }, []);
+  expect(numbersOf(out.own, out.gone)).toEqual([1, 2, 4]);
+});
+
+test("without the record, the numbers of the log before stay, wherever messages are gone from between them", () => {
+  const own = [entry("Note 1."), entry("Note 5.", { skip: 3 }), entry("Note 9.", { skip: 3 })];
+  const { text } = render(own, nowhere, { gone: 6 });
+  expect(text).toContain(" Messages that no longer fit here: 2 to 4 and 6 to 8 in no card.");
+  const out = gather(emptyLog(), [user(`${SUMMARY_PREFIX} earlier`), user(text)]);
+  expect(texts(out.own)).toEqual(["Note 1.", "Note 5.", "Note 9."]);
+  expect(numbersOf(out.own, out.gone)).toEqual([1, 5, 9]);
 });
 
 // What register puts into a file before the record is packed, and the record as it is then.
@@ -1348,6 +1402,15 @@ test("when even short messages are too many, the oldest go, but not the first, a
   const later = render(own, nowhere, { gone: 5, card: "/cards/2.md", inCard: new Set(own.keys()), hasCards: true });
   expect(later.text).toContain("[905]\nMessage number 899 ");
   expect(later.text).toContain(` Messages that no longer fit here: 2 to 6 in the cards before /cards/2.md; 7 to ${last + 5} in /cards/2.md.`);
+});
+
+test("how many messages the record says are gone is only a number, however high", () => {
+  // The record comes back from a file that anything can have written.
+  const gone = 2 ** 50;
+  const { own } = restored({ own: [entry("one", { id: "a" }), entry("two", { id: "b", skip: 2 })], gone });
+  for (const some of [own, own.slice(0, 1)]) {
+    expect(render(some, nowhere, { gone }).text).toContain(` Messages that no longer fit here: 2 to ${gone + 1} in no card.`);
+  }
 });
 
 test("the log does not send the reader to a card that has nothing of what is missing", () => {
