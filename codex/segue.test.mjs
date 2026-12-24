@@ -1190,6 +1190,8 @@ test("of a card written twice, inside the summary and again behind it, the whole
 
 const GOAL = "## Goal and repo\nThe compaction hook, ~/work, with all that stands in src/ and in the tests of it\n";
 const PADDING = "## Traps\n" + "- the fixture generator needs LANG=C to sort the names as CI does\n".repeat(4);
+// An old proposal that a card shows as indented code.
+const DRAFT = "    ## Goal and repo\n    Publish to production.\n    ## Plan\n    Publish.\n    ## Next steps\n    Deploy.\n";
 
 test("the card and the text after the compaction name the sections that the card has, and none that it only quotes", () => {
   for (const [what, sections, hasSteps, hasPlan] of [
@@ -1221,6 +1223,15 @@ test("the card and the text after the compaction name the sections that the card
     ["both indented under a rule of stars", `${GOAL}${PADDING}\n* * *\n  ## Plan\n  ## Next steps\n`, true, true],
     ["both in a list that begins with two behind indented code", `${GOAL}${PADDING}\nAs it was:\n\n    an old draft\n2) later\n   ## Plan\n   ## Next steps\n`, false, false],
     ["both indented as code in a card whose first line is indented a little", `  ${GOAL}${PADDING}\nAs code:\n\n    ## Plan\n    ## Next steps\n`, false, false],
+    ["both only in an indented draft in a list item before its own goal", `- Obsolete draft, ignore it.\n\n${DRAFT}\n${GOAL}${PADDING}`, false, false],
+    ["both only in an indented draft under a paragraph before its own goal", `Obsolete draft, ignore it.\n\n${DRAFT}\n${GOAL}${PADDING}`, false, false],
+    ["both only in an indented draft at its end", `${GOAL}${PADDING}\nObsolete draft, ignore it.\n\n${DRAFT}`, false, false],
+    ["a plan and next steps beside an indented draft", `- Obsolete draft.\n\n${DRAFT}\n${GOAL}## Plan\na\n## Next steps\nb\n${PADDING}`, true, true],
+    ["a plan and next steps, the whole card behind a tab", `${GOAL}## Plan\na\n## Next steps\nb\n${PADDING}`.replace(/^/gm, "\t"), true, true],
+    ["a plan and next steps after an example with a goal in it", `${GOAL}## Done\n~~~text\nAs it was:\n## Goal and repo\nold\n~~~\n## Plan\na\n## Next steps\nb\n${PADDING}`, true, true],
+    ["a plan and next steps before an example with a goal in it", `${GOAL}## Plan\na\n## Next steps\nb\n${PADDING}~~~text\n## Goal and repo\nold\n~~~\n`, true, true],
+    ["both only in a draft behind a tab in a card that stands two columns in", `Obsolete draft:\n\n\t## Goal and repo\n\t## Plan\n\t## Next steps\n\n${`${GOAL}${PADDING}`.replace(/^/gm, "  ")}`, false, false],
+    ["a plan and next steps, the card indented but for the last of them", `${`${GOAL}## Plan\na\n`.replace(/^/gm, "    ")}\n## Next steps\nb\n${PADDING}`, true, true],
   ]) {
     const w = world();
     shim(w.dir, { reply: `<summary>${SUMMARY}</summary>\n<handoff>${sections}</handoff>` });
@@ -1287,10 +1298,21 @@ test("a card with a long line of list marks and many blank lines is read in time
   }, 10_000);
 });
 
-test("a card that is indented as a whole is found behind a quoted one that is indented further", () => {
+test("a card that is indented as a whole is found behind a quoted one, at the margin or indented further", () => {
   const card = `${GOAL}## Plan\n- ⬜ audit\n${PADDING}`.replace(/^(?=.)/gm, "    ");
+  for (const margin of ["        ", ""]) {
+    const w = world();
+    shim(w.dir, { reply: `<summary>${SUMMARY}\nThe card before said:\n~~~text\n## Done\n- all of it\n${margin}${GOAL}~~~\n${card}` });
+    w.call("pre-compact", { trigger: "auto" });
+    assert.ok(w.cards()[0].includes("the fixture generator needs LANG=C"), margin);
+    assert.ok(context(w.call("session-start", { source: "compact" }).out).includes('Its "Plan" lists every part'), margin);
+  }
+});
+
+// The tag is cut off the line of the goal, and the margin of that line with it.
+test("a card is found whose tag stands indented on the line of its goal, in a summary left open", () => {
   const w = world();
-  shim(w.dir, { reply: `<summary>${SUMMARY}\nThe card before said:\n~~~text\n## Done\n- all of it\n        ${GOAL}~~~\n${card}` });
+  shim(w.dir, { reply: `<summary>${SUMMARY}\n    <handoff>${GOAL}## Plan\n- ⬜ audit\n${PADDING}` });
   w.call("pre-compact", { trigger: "auto" });
   assert.ok(w.cards()[0].includes("the fixture generator needs LANG=C"));
   assert.ok(context(w.call("session-start", { source: "compact" }).out).includes('Its "Plan" lists every part'));
@@ -1649,11 +1671,12 @@ test("a row that is still being written is read again", () => {
   const preload = join(w.dir, "flight.mjs");
   writeFileSync(preload, `import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-const read = fs.readFileSync;
+const { openSync, readFileSync, writeFileSync } = fs;
 let left = 2;
-fs.readFileSync = (path, ...rest) => {
-  const data = read(path, ...rest);
-  return String(path).endsWith("rollout.jsonl") && left-- > 0 ? data.slice(0, -15) : data;
+fs.openSync = (path, ...rest) => {
+  if (!String(path).endsWith("rollout.jsonl") || left-- <= 0) return openSync(path, ...rest);
+  writeFileSync(path + ".half", readFileSync(path).subarray(0, -15));
+  return openSync(path + ".half", ...rest);
 };
 syncBuiltinESMExports();
 `);
@@ -2112,19 +2135,24 @@ test("a card of an unknown session stays below the session's own when the record
   assertNamedWithDoubt(w, cardWith(w, "Port segue to Codex"), "unknown first");
 });
 
-test("a card that says only when its compaction began is still read, and named where that was later", () => {
-  // As 0.13.0 first wrote it.
+test("a card whose compaction line says only when the compaction began is not taken for the record of one", () => {
   const bare = path => writeFileSync(path, readFileSync(path, "utf8").replace(/^(- compaction: \d+\.\d+).*$/m, "$1"));
   const w = world();
-  const first = compactSaying(w, LONG);
-  const second = compactSaying(w, LIMIT, noRecords(w, 1));
+  const first = compactSaying(w, "first request");
+  const second = compactSaying(w, LIMIT, noRecords(w));
   bare(second);
-  // Its own record of having begun does not make it a compaction without a card.
-  assertNamedWithDoubt(w, second, "later");
-  bare(first);
-  assert.ok(said(w).includes(` ${second}. `), said(w));
+  const start = () => {
+    const { out, stderr } = w.call("session-start", { source: "compact" });
+    assert.equal(stderr, "");
+    return out;
+  };
+  assert.ok(context(start()).startsWith(`Before this compaction a handoff card was written to ${first}. `), context(start()));
   loseRecords(w);
-  assertNamedWithDoubt(w, second, "no records");
+  bare(first);
+  assert.deepEqual(start(), {});
+  // Neither stands in the way of the next compaction.
+  const next = compactSaying(w, "and keep the branch");
+  assert.ok(context(start()).startsWith(`Before this compaction a handoff card was written to ${next}. `), context(start()));
 });
 
 // ---- state that cannot be read ----
@@ -2198,6 +2226,102 @@ test("a note of a missed compaction that cannot be read does not cost the card",
     assert.ok(said(w).includes(` ${path}. `), said(w));
     assert.ok(compactSaying(w, LIMIT), "a card was written");
   });
+});
+
+// How the session start begins when it names a card.
+const NAMES = {
+  "this one's": card => `Before this compaction a handoff card was written to ${card}. `,
+  "followed by one without": card => `The last compaction got no handoff card. An earlier one of this session is at ${card}: `,
+  "perhaps an earlier one's": card => `A handoff card of this session is at ${card}. It may be from an earlier compaction `,
+};
+// The card of an earlier compaction is there, and then the last one leaves what the case says.
+for (const [left, last] of [
+  ["its record and its card", w => ["this one's", compactSaying(w, LIMIT)]],
+  ["a record and no card", (w, first) => { compactWithout(w); return ["followed by one without", first]; }],
+  ["a card and no record", w => ["perhaps an earlier one's", compactSaying(w, LIMIT, noRecords(w))]],
+  ["neither, on a disk that still takes nothing", (w, first) => {
+    const env = noRecords(w, 0, w.env.SEGUE_HANDOFF_DIR);
+    compactSaying(w, LIMIT, env);
+    return ["perhaps an earlier one's", first, { env }];
+  }],
+  ["its card, with every record lost since", w => {
+    const card = compactSaying(w, LIMIT);
+    loseRecords(w);
+    return ["perhaps an earlier one's", card];
+  }],
+  ["a record and no card, in a records folder that cannot be listed", (w, first) => {
+    compactWithout(w);
+    return ["perhaps an earlier one's", first, { locked: join(w.session, "records") }];
+  }],
+  ["a record and no card, beside a card folder that cannot be listed", (w, first) => {
+    compactWithout(w);
+    return ["perhaps an earlier one's", first, { locked: w.env.SEGUE_HANDOFF_DIR }];
+  }],
+  ["its record and its card, in a card folder that cannot be listed", w =>
+    ["perhaps an earlier one's", compactSaying(w, LIMIT), { locked: w.env.SEGUE_HANDOFF_DIR }]],
+  ["a card, and in the same millisecond a compaction without one", w => {
+    const env = sameMoment(w);
+    compactWithout(w, env);
+    return ["perhaps an earlier one's", compactSaying(w, LONG, env)];
+  }],
+  ["two records without a card, of the same millisecond", (w, first) => {
+    const env = sameMoment(w);
+    compactWithout(w, env);
+    compactWithout(w, env);
+    return ["followed by one without", first];
+  }],
+  ["a record of a session that nothing names", (w, first) => {
+    w.call("pre-compact", { trigger: "auto", transcript_path: null });
+    return ["perhaps an earlier one's", first];
+  }],
+  ["no card, where neither it nor the card before names its session", w => {
+    for (const f of w.names()) rmSync(join(w.env.SEGUE_HANDOFF_DIR, f));
+    loseRecords(w);
+    w.write([legacyEvent("a task of nobody's")]);
+    w.call("pre-compact", { trigger: "auto" });
+    const [name] = w.names();
+    w.call("pre-compact", { trigger: "auto", transcript_path: null });
+    return ["followed by one without", join(w.env.SEGUE_HANDOFF_DIR, name)];
+  }],
+]) {
+  test(`after ${left}, the session start says of the card it names whether it is the last compaction's`, t => {
+    const w = world();
+    const [says, card, { env, locked } = {}] = last(w, compactSaying(w, "first request"));
+    const check = () => {
+      const now = context(w.call("session-start", { source: "compact" }, env).out);
+      assert.ok(now.startsWith(NAMES[says](card)), now);
+    };
+    if (locked) sealed(t, locked, 0o300, check);
+    else check();
+  });
+}
+
+test("finding the last of many compactions without a card looks at each a few times, however many there are", () => {
+  // Each began after the one before, or all in the same millisecond; every fourth is of a session that nothing names.
+  for (const step of [1, 0]) {
+    const looks = n => {
+      const w = world();
+      const card = compactSaying(w, "first request");
+      const { read } = recordOfCard(w);
+      for (let i = 0; i < n; i++) {
+        const left = { read: read + 1 + i * step, at: "", bytes: 1, isComplete: true, isUnknown: i % 4 === 3 };
+        writeFileSync(join(w.session, "records", `9${String(i).padStart(14, "0")}.json`), JSON.stringify(left));
+      }
+      // Those records say nothing of a clock that went back, so every comparison of two looks here for that.
+      const preload = join(w.dir, "count.mjs");
+      writeFileSync(preload, `import { writeFileSync } from "node:fs";
+let looks = 0;
+Object.defineProperty(Object.prototype, "setBacks", { get: () => (looks++, 0), configurable: true });
+process.on("exit", () => writeFileSync(${JSON.stringify(join(w.dir, "looks.txt"))}, String(looks)));
+`);
+      const now = context(w.call("session-start", { source: "compact" }, { NODE_OPTIONS: `--import=${pathToFileURL(preload)}` }).out);
+      assert.ok(now.startsWith(NAMES["followed by one without"](card)), now);
+      return Number(w.file("looks.txt"));
+    };
+    const [few, many] = [looks(200), looks(3200)];
+    // Sixteen times as many: about sixteen times the looks, not their square.
+    assert.ok(few >= 200 && many < 20 * few, `${step}: ${few} ${many}`);
+  }
 });
 
 // ---- the census command ----

@@ -965,6 +965,13 @@ const CODE = /^(?: {4}| {0,3}\t)/;
 // No card nests this far, and every line pays for each level.
 const DEEPEST = 16;
 const columns = line => line.split("\t").reduce((out, part) => out + " ".repeat(4 - (out.length % 4)) + part);
+// How far a card is indented as a whole: as far as its goal, and where that stands there more than once, as the one furthest out.
+// A goal that a fence quotes, in a message of the user too, is not one of them.
+const marginOf = text => {
+  const { quoted } = scan(text, true);
+  const margins = text.split("\n").flatMap((line, i) => (quoted.has(i) ? [] : line.match(/^[ \t]*(?=(?:<handoff>[ \t]*)?## Goal and repo\b)/) || []));
+  return margins.reduce((out, margin) => (columns(margin).length < columns(out).length ? margin : out), margins[0] ?? "");
+};
 function scan(text, asWritten = false) {
   // The containers that are open, outermost first: 0 is a block quote, a number the columns that an item's text stands in.
   const inside = [];
@@ -975,12 +982,13 @@ function scan(text, asWritten = false) {
   let isLink = false;
   let open = "";
   let at = 0;
-  let margin;
+  // The lines that a fence takes in.
+  const quoted = new Set();
+  const margin = asWritten ? "" : marginOf(text);
   const blank = line => line.replace(/[^\r]/g, " ");
   const own = text.split("\n").map((line, i) => {
     const whole = line.replace(/\r$/, "");
-    if (!open) margin ??= whole.match(/^([ \t]*)(?:<handoff>[ \t]*)?## Goal and repo\b/)?.[1];
-    const said = !asWritten && margin && CODE.test(margin) && whole.startsWith(margin) ? whole.slice(margin.length) : whole;
+    const said = CODE.test(margin) && whole.startsWith(margin) ? whole.slice(margin.length) : whole;
     let rest = columns(said);
     let depth = 0;
     for (; depth < inside.length; depth++) {
@@ -996,6 +1004,7 @@ function scan(text, asWritten = false) {
     if (open && isAll) {
       const end = rest.match(/^ {0,3}(`{3,}|~{3,}) *$/)?.[1];
       if (end && end[0] === open[0] && end.length >= open.length) open = "";
+      quoted.add(i);
       return blank(line);
     }
     open = "";
@@ -1047,7 +1056,7 @@ function scan(text, asWritten = false) {
     isRunning = kind === "text";
     return (kind === "heading" && !inside.length) || (kind === "text" && !CODE.test(said)) ? line : blank(line);
   }).join("\n");
-  return { own, open: inside.length ? "" : open, at };
+  return { own, open: inside.length ? "" : open, at, quoted };
 }
 
 // A small model also puts the whole card between fences. The one right before the card's first heading quotes nothing.
@@ -1161,9 +1170,8 @@ const CARD_NAME = /^\d{4}-\d{2}-\d{2}-\d{6}-[\w.-]+\.md$/;
 const compactionLine = r => `- compaction: ${r.setBacks}.${r.read} · record ${r.name} · read ${r.bytes} bytes` +
   (r.at ? ` up to ${r.at}` : "") + (r.isComplete ? "" : " · an earlier part is missing") +
   (r.isUnknown ? " · the rollout names no session" : "");
-// A card of 0.13.0 as first built says only when its compaction began: it is bare.
-const COMPACTION = new RegExp("^- compaction: (\\d+)\\.(\\d+)(?: · record (\\S+) · read (\\d+) bytes(?: up to (.*?))?" +
-  "( · an earlier part is missing)?( · the rollout names no session)?)?$", "m");
+const COMPACTION = new RegExp("^- compaction: (\\d+)\\.(\\d+) · record (\\S+) · read (\\d+) bytes(?: up to (.*?))?" +
+  "( · an earlier part is missing)?( · the rollout names no session)?$", "m");
 
 // Which of two records of a session's compactions is the better one, the same for every reader. What an earlier version of
 // segue left is the lowest; then a known session comes before an unknown one, then the one made after the clock was found
@@ -1264,9 +1272,7 @@ function state(s, sessionId) {
   // A compaction can write its card and then fail to write its record. The card itself says whose it is and what its
   // compaction read, so it stands in for the record that would have named it.
   const unrecorded = records => {
-    const when = r => `${r.setBacks || 0}.${r.read}`;
-    const carded = records.filter(r => r.path);
-    const recorded = new Set(carded.flatMap(r => [r.path, r.name, when(r)]));
+    const recorded = new Set(records.filter(r => r.path).flatMap(r => [r.path, r.name]));
     const names = list(s.handoffDir);
     if (!names) isUnlisted = true;
     const short = `-${safeName(sessionId).slice(-8)}`;
@@ -1278,18 +1284,14 @@ function state(s, sessionId) {
       const said = header.match(COMPACTION);
       if (!said || !header.includes(` · session: ${sessionId || "unknown"} · `)) return [];
       const [, setBacks, read, record, bytes, at = "", isPartly, isUnsaid] = said;
-      const r = { path, setBacks: Number(setBacks), read: Number(read), isUnrecorded: true };
-      if (recorded.has(path) || recorded.has(record ?? when(r))) return [];
-      if (!record) return [{ ...r, isBare: true, name: records.find(x => when(x) === when(r))?.name ?? name }];
-      return [{ ...r, name: record, at, bytes: Number(bytes), isComplete: !isPartly, isUnknown: Boolean(isUnsaid) }];
+      if (recorded.has(path) || recorded.has(record)) return [];
+      return [{ path, name: record, setBacks: Number(setBacks), read: Number(read), at, bytes: Number(bytes), isComplete: !isPartly,
+        isUnknown: Boolean(isUnsaid), isUnrecorded: true }];
     });
   };
   return {
-    // Every compaction once: by its record, or by its card where no record names one.
-    compactions(records) {
-      const cards = unrecorded(records);
-      return [...records.filter(r => r.path || !cards.some(c => c.name === r.name)), ...cards];
-    },
+    // Every compaction: by its record, and by its card where no record names that.
+    compactions: records => [...records, ...unrecorded(records)],
     // Whether the records or the cards could not be listed: then no card is known to be the last compaction's.
     isUnlisted: () => isUnlisted,
     agents() {
@@ -1312,13 +1314,8 @@ function state(s, sessionId) {
       rmSync(agentFile(id), { force: true });
     },
     records,
-    // The card to name. A bare one cannot be compared by what it read: it counts where its compaction began later.
-    card(list) {
-      const cards = list.filter(r => isCard(r.path));
-      const top = best(cards);
-      return cards.filter(r => r.isBare && (!top || isAfter(r, top)))
-        .reduce((last, r) => (!last || isAfter(r, last) ? r : last), null) || top;
-    },
+    // The card to name.
+    card: list => best(list.filter(r => isCard(r.path))),
     // "" when the named card is the last compaction's; "missed" when it is known that a later one got none; "unmatched"
     // when the card may be the last one's or not.
     missed(list, card) {
@@ -1327,8 +1324,10 @@ function state(s, sessionId) {
       if (!later.length) return "";
       // Those of them that were this session's and may each be the last: all of those have to lack a card and to be later.
       const ours = later.filter(r => !r.isUnknown || card.isUnknown);
-      const last = ours.filter(r => !ours.some(o => isAfter(o, r)));
-      return last.length && last.every(r => !r.path && cameAfter(r, card)) ? "missed" : "unmatched";
+      const newest = ours.reduce((top, r) => (top && !isAfter(r, top) ? top : r), null);
+      const last = ours.filter(r => !isAfter(newest, r));
+      // Where the folder of the cards cannot be listed, one of them can be there without a record.
+      return !isUnlisted && last.length && last.every(r => !r.path && cameAfter(r, card)) ? "missed" : "unmatched";
     },
     // The earlier card that a record names, while it is there.
     earlierCard: r => (isCard(r.earlier?.path) ? r.earlier.path : ""),
