@@ -4,6 +4,7 @@ and the runner and the report refuse what they must. No model is called: python3
 The runner is tested with its one method that starts the client replaced. The extractive control is run with node when
 node is installed."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -1412,6 +1413,169 @@ class Runner(Client):
         self.assertIsNone(turn(init, {"type": "result", "subtype": "success"})["cost"])
 
 
+@contextlib.contextmanager
+def another_file_system(root):
+    """Refuses a rename into or out of `root`, as between two file systems."""
+    def refusing(real):
+        def rename(a, b, **kw):
+            if Path(a).is_relative_to(root) != Path(b).is_relative_to(root):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            real(a, b, **kw)
+        return rename
+    with mock.patch.object(os, "replace", refusing(os.replace)), mock.patch.object(os, "rename", refusing(os.rename)):
+        yield
+
+
+def state(path):
+    """What stands at `path`: the target of a link, the entries of a folder, the bytes of a file, or None."""
+    if path.is_symlink():
+        return os.readlink(path)
+    if path.is_dir():
+        return {p.name: state(p) for p in path.iterdir()}
+    return path.read_bytes() if path.exists() else None
+
+
+@contextlib.contextmanager
+def cut(point, src, dst, how):
+    """A move from `src` to `dst` that is stopped by `how` while it copies, as the copy is about to take its place, or
+    while the source is removed. Yields what stood at `dst` each time the move got to such a point."""
+    seen, copied = [], []
+    copy, replace, rmtree, unlink = shutil.copyfile, os.replace, shutil.rmtree, Path.unlink
+
+    def part_way(a, b, **kw):
+        copied.append(a)
+        # The second file of a folder, so that one is there already.
+        if len(copied) < (2 if src.is_dir() else 1):
+            return copy(a, b, **kw)
+        Path(b).write_bytes(Path(a).read_bytes()[:3])
+        seen.append(state(dst))
+        how()
+
+    def last_step(a, b):
+        if Path(b) == dst and not Path(a).is_relative_to(src.parent):
+            seen.append(state(dst))
+            how()
+        replace(a, b)
+
+    def removal(path, *a, **kw):
+        if Path(path) != src:
+            return (unlink if isinstance(path, Path) else rmtree)(path, *a, **kw)
+        seen.append(state(dst))
+        if src.is_dir():
+            unlink(next(p for p in src.rglob("*") if p.is_file()))
+        how()
+    patches = {"copy": [(shutil, "copyfile", part_way)], "rename": [(os, "replace", last_step)],
+               "removal": [(shutil, "rmtree", removal), (Path, "unlink", lambda path, *a, **kw: removal(path, *a, **kw))]}
+    with contextlib.ExitStack() as stack:
+        for patch in patches[point]:
+            stack.enter_context(mock.patch.object(*patch))
+        yield seen
+
+
+def broken_disk():
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+class Moved(Case):
+    """Finished work that goes to another file system, where a rename is refused."""
+
+    def setUp(self):
+        super().setUp()
+        self.here, self.there = Path(self.tmp, "here"), Path(self.tmp, "there")
+        self.here.mkdir()
+        self.there.mkdir()
+
+    def folder(self, name="runs", run="native-1"):
+        src = self.here / name
+        (src / run / "ws").mkdir(parents=True)
+        (src / run / "record.json").write_text("{}")
+        (src / run / "ws/notes").write_text("notes " * 20)
+        return src
+
+    def file(self):
+        src = self.here / "setup.json"
+        src.write_text('{"session": "new"}')
+        return src
+
+    def test_a_move_across_file_systems_takes_the_whole_of_it_with_its_links(self):
+        def folder():
+            src = self.folder()
+            for name, to in (("to-file", "native-1/record.json"), ("to-folder", "native-1/ws"), ("to-nothing", "gone")):
+                (src / name).symlink_to(to)
+            return src
+
+        def link(to):
+            def make():
+                (self.there / "link").unlink(missing_ok=True)
+                (self.here / "link").symlink_to(to)
+                return self.here / "link"
+            return make
+        kept = self.folder("kept", "full-1")
+        before = state(kept)
+        for make in (folder, self.file, link(kept / "full-1/record.json"), link(kept)):
+            src = make()
+            dst, whole = self.there / src.name, state(src)
+            with another_file_system(self.there):
+                runner.move(src, dst)
+            self.assertEqual((state(dst), state(src)), (whole, None), src.name)
+            self.assertIn(dst.name, os.listdir(self.there))
+            self.assertEqual([n for n in os.listdir(self.there) if n.startswith(".")], [], src.name)
+        # What a link that was moved on its own points to stays where it was.
+        self.assertEqual(state(kept), before)
+
+    def test_a_move_that_is_cut_short_leaves_no_half_copy_and_can_be_made_again(self):
+        self.addCleanup(runner.stop.clear)
+        self.addCleanup(runner.halted.clear)
+        for s in runner.STOPS:
+            self.addCleanup(signal.signal, s, signal.getsignal(s))
+
+        def signalled(s):
+            def how():
+                signal.signal(s, runner.halt)
+                signal.raise_signal(s)
+            return how
+        cuts = {"a full disk": broken_disk} | {s.name: signalled(s) for s in runner.STOPS}
+        for what in ("folder", "file", "file over an older one"):
+            for point in ("copy", "rename", "removal"):
+                for name, how in cuts.items():
+                    case = f"{what}, {point}, {name}"
+                    src = self.folder() if what == "folder" else self.file()
+                    dst, whole = self.there / src.name, state(src)
+                    if what == "file over an older one":
+                        dst.write_text('{"session": "old"}')
+                    was = state(dst)
+                    with another_file_system(self.there), cut(point, src, dst, how) as seen, self.assertRaises((OSError, SystemExit), msg=case):
+                        runner.move(src, dst)
+                    self.assertTrue(seen, case)
+                    for at in [*seen, state(dst)]:
+                        self.assertIn(at, (was, whole), case)
+                    # The source gives nothing up before the whole of it stands at the target.
+                    if state(dst) != whole:
+                        self.assertEqual(state(src), whole, case)
+                    with another_file_system(self.there):
+                        runner.move(src, dst)
+                    self.assertEqual((state(dst), state(src)), (whole, None), case)
+                    shutil.rmtree(self.there)
+                    self.there.mkdir()
+
+    def test_a_part_folder_left_by_a_cut_move_is_not_counted_as_a_run(self):
+        out = self.there
+        (out / "results.design.json").write_text(json.dumps({"arms": ["native"], "seeds": [1, 2]}))
+        (out / "s01/runs/native-1").mkdir(parents=True)
+        (out / "s01/runs/native-1/record.json").write_text("{}")
+        (out / "s01/setup.json").write_text(json.dumps({"session": "s", "config": {}}))
+        # One run on its way into the folder of runs, and a folder of runs on its way into a seed, both cut with the copy whole.
+        for src, dst in ((self.folder("new-1", "."), out / "s01/runs/new-1"), (self.folder(), out / "s02/runs")):
+            with another_file_system(out), cut("rename", src, dst, broken_disk), self.assertRaises(OSError):
+                runner.move(src, dst)
+        self.assertEqual(len(list(out.rglob("record.json"))), 3)
+        with mock.patch.object(sys, "argv", ["report.py", str(out / "results.jsonl")]), self.assertRaises(SystemExit) as e:
+            report.main()
+        self.assertIn(f"finished runs recorded under {out}: 1.", str(e.exception))
+        lane = types.SimpleNamespace(kept=out / "s01", config=lambda: {}, sc=Scenario(1))
+        self.assertEqual(runner.foreign(lane), ["s01/runs/native-1"])
+
+
 class Simulated(FakeClient):
     """Does in the workspace and in the transcript what the setup turns ask for."""
     calls = []
@@ -1712,6 +1876,8 @@ class Stopped(Client):
             table = subprocess.run([sys.executable, "-B", str(HERE / "report.py"), self.args.out + "/results.jsonl"],
                                    capture_output=True, text=True).stderr
             self.assertIn(f"finished runs recorded under {self.args.out}: 1.", table)
+            self.assertIn("\nnothing to score yet: asked for arms full, native and seeds 1", table)
+            self.assertNotIn("no run at all", table)
             for d in (self.args.out, self.args.store):
                 shutil.rmtree(d)
             self.pid.unlink()
@@ -1890,12 +2056,36 @@ class Report(Case):
                       said)
         self.assertNotIn(": 0.", said)
         self.assertIn("run the same run.py command with the same --out", said)
-        self.assertIn("asked for arms native, new and seeds 1, 2", said)
+        self.assertIn("\nnothing to score yet: asked for arms native, new and seeds 1, 2", said)
+        self.assertNotIn("no run at all", said)
+        # The store is missing, holds a run of a killed run.py, or cannot be read: the same words, and no count.
+        store = Path(self.tmp) / "store"
+        (store / "0f/s01/runs/new-1").mkdir(parents=True)
+        (store / "0f/s01/runs/new-1/record.json").write_text(json.dumps(row(1, "new")))
+        self.addCleanup(store.chmod, 0o700)
+        for mode in (0o700, 0o000):
+            store.chmod(mode)
+            self.assertEqual(self.stopped(), said, oct(mode))
         # One record that is whole and one that was cut off: only the first is there.
         for label, text in (("native-1", json.dumps(row(1, "native"))), ("new-1", '{"seed":')):
             (Path(self.tmp) / "s01/runs" / label).mkdir(parents=True)
             (Path(self.tmp) / "s01/runs" / label / "record.json").write_text(text)
-        self.assertIn("finished runs recorded under " + self.tmp + ": 1.", self.stopped())
+        said = self.stopped()
+        self.assertIn("finished runs recorded under " + self.tmp + ": 1.", said)
+        self.assertIn("\nnothing to score yet: asked for", said)
+
+    def test_an_empty_results_file_of_an_earlier_command_does_not_hide_the_runs_recorded_since(self):
+        (Path(self.tmp) / "results.design.json").write_text(json.dumps({"arms": ["native", "new"], "seeds": [1, 2]}))
+        (Path(self.tmp) / "results.jsonl").write_text("")
+        # With nothing recorded it is the file of a command that ran to its end and got no run.
+        self.assertEqual(self.stopped(), "no run at all: asked for arms native, new and seeds 1, 2")
+        (Path(self.tmp) / "s01/runs/native-1").mkdir(parents=True)
+        (Path(self.tmp) / "s01/runs/native-1/record.json").write_text(json.dumps(row(1, "native")))
+        said = self.stopped()
+        self.assertIn(f"results.jsonl is empty; finished runs recorded under {self.tmp}: 1.", said)
+        self.assertTrue(said.endswith("\nnothing to score yet: asked for arms native, new and seeds 1, 2"), said)
+        # Runs recorded beside a file that holds them are the ordinary end of a command.
+        self.assertNotIn("interrupted", self.table([row(1, "native")]))
 
     def test_an_aggregate_that_was_cut_off_counts_only_its_whole_records_and_says_so(self):
         f = Path(self.tmp) / "results.jsonl"
@@ -1913,7 +2103,12 @@ class Report(Case):
             self.assertEqual(self.line(t, "requirements kept, all 8"), "| requirements kept, all 8 | 0% | 100% |")
         # Cut within the first record: nothing to tabulate.
         f.write_text('{"seed": 1, "ar')
-        self.assertIn("is cut off, its whole records: 0;", self.stopped())
+        said = self.stopped()
+        self.assertIn("is cut off, its whole records: 0;", said)
+        self.assertTrue(said.endswith("\nnothing to score yet: asked for arms native, new and seeds 1, 2"), said)
+        (Path(self.tmp) / "results.design.json").unlink()
+        said = self.stopped()
+        self.assertTrue(said.endswith("\nnothing to score yet"), said)
         # A design that was cut off says nothing, and does not stop the report.
         (Path(self.tmp) / "results.design.json").write_text('{"arms": [')
         self.assertNotIn("The run was interrupted", self.table([row(1, "native")]))

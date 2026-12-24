@@ -128,7 +128,16 @@ def move(src, dst):
         src.rmdir()
     elif src.exists():
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(src, dst)
+        try:
+            os.replace(src, dst)
+        except OSError:
+            # Another file system: a copy that a signal cuts short must not stand where the whole one belongs.
+            part = Path(tempfile.mkdtemp(prefix=".part-", dir=dst.parent)) / dst.name
+            tree = src.is_dir() and not src.is_symlink()  # a link goes as a link, as a rename takes it
+            shutil.copytree(src, part, symlinks=True) if tree else shutil.copy2(src, part, follow_symlinks=False)
+            os.replace(part, dst)
+            part.parent.rmdir()
+            shutil.rmtree(src) if tree else src.unlink()
 
 
 def kept_folder(args):

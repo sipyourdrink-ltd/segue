@@ -101,9 +101,10 @@ def read(results):
         else:
             got = [parsed(x) for x in f.read_text(errors="replace").splitlines() if x.strip()]
             rows += [r for r in got if r is not None]
-            if None not in got:
+            # An empty file beside recorded runs is what an earlier command left: they came after it.
+            if None not in got and (got or not any(f.parent.glob("s*/runs/*/record.json"))):
                 continue
-            why = f"{f.name} is cut off, its whole records: {len(got) - got.count(None)}"
+            why = f"{f.name} is cut off, its whole records: {len(got) - got.count(None)}" if got else f"{f.name} is empty"
         kept = sum(parsed(p.read_text(errors="replace")) is not None for p in f.parent.glob("s*/runs/*/record.json"))
         # None under --out does not mean none: after a kill that nothing can catch they are still in the store.
         found = (f"finished runs recorded under {f.parent}: {kept}" if kept else
@@ -123,7 +124,8 @@ def main():
     asked_seeds = {s for d in designs for s in d["seeds"]} | {s for r in rows for s in r.get("asked", [])}
     if not rows and (designs or stopped):
         asked = f"asked for arms {', '.join(sorted(asked_arms))} and seeds {', '.join(map(str, sorted(asked_seeds)))}" if designs else ""
-        sys.exit("\n".join(stopped + [f"no run at all: {asked}" if asked else "no run at all"]))
+        none = "nothing to score yet" if stopped else "no run at all"
+        sys.exit("\n".join(stopped + [f"{none}: {asked}" if asked else none]))
     config = one_experiment(rows)
     good = [r for r in rows if r["valid"]]
     arms = list(dict.fromkeys([r["arm"] for r in rows] + sorted(asked_arms)))
