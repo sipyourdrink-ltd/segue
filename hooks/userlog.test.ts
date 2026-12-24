@@ -283,9 +283,33 @@ test("a message whose row the host never named is in a conversation that has its
   const [second, third] = [1, 2].map(n => entry("yes", { id: `t0-yes${n}`, isUnplaced: true })) as [Entry, Entry];
   const changed = entry("Ship it.", { id: "t0-ship", isUnplaced: true, given: idOf("Ship it on Friday.") });
   const queued = entry("Ship it on Friday.", { id: "t0-queued", after: rowId(talk[1]!.handle) });
-  expect([...readIn([known, queued, second, third, changed], talk)]).toEqual([second.id, changed.id]);
+  const has = (own: Entry[], messages: Message[]) => [...readIn({ ...emptyLog(), own }, messages)];
+  expect(has([known, queued, second, third, changed], talk)).toEqual([second.id, changed.id]);
   // Words that are there twice are there for two.
-  expect([...readIn([second, third], [user("yes"), user("yes")])]).toEqual([second.id, third.id]);
+  expect(has([second, third], [user("yes"), user("yes")])).toEqual([second.id, third.id]);
+});
+
+test("a row that the record knows to be somebody else's is not where a message of the person was read", () => {
+  const [scheduled, typed, carried] = [user("go on"), user("go on"), user(`${LOG_PREFIX}\n[1]\nShip it.`)];
+  const late = entry("go on", { id: "t0-late", isUnplaced: true });
+  const byRow = { ...emptyLog(), own: [late], others: [otherOf({ id: rowId(scheduled.handle), text: "go on" })] };
+  // Behind a compaction the row has another name, and the record has its place behind the log.
+  const byPlace = { ...emptyLog(), own: [late], others: [`0=${idOf("go on")}`], log: idOf(carried.text) };
+  for (const [log, before] of [[byRow, []], [byPlace, [carried]]] as const) {
+    expect([...readIn(log, [...before, scheduled])]).toEqual([]);
+    expect([...readIn(log, [...before, scheduled, typed])]).toEqual([late.id]);
+  }
+});
+
+test("a row of the transcript is there for one message only, however it can be read", () => {
+  const [wrapped, carried] = [user("<system-reminder>\nA note.\n</system-reminder>\ngo on"), user(`${LOG_PREFIX}\n[1]\nShip it.`)];
+  const asSent = entry(wrapped.text, { id: "t0-sent", isUnplaced: true });
+  const [words, again] = ["t0-words", "t0-again"].map(id => entry("go on", { id, isUnplaced: true })) as [Entry, Entry];
+  expect([...readIn({ ...emptyLog(), own: [asSent, words] }, [wrapped])]).toEqual([asSent.id]);
+  // One that the record has at its place behind the log is taken by that one.
+  const kept = entry("go on", { id: "gone-row", below: 0 });
+  const log = { ...emptyLog(), own: [kept, again], log: idOf(carried.text) };
+  expect([...readIn(log, [carried, user("go on")])]).toEqual([]);
 });
 
 test("a message is known by its row: of three alike each is its own, and a fourth that somebody else sent is not the person's", () => {
@@ -621,6 +645,72 @@ test("a message whose row is not there yet is not the one of the same words that
   const here = [...s.talk];
   say(s, "yes");
   expect(texts(gather(s.log, here).own)).toEqual(["The brief.", "yes", "Go on.", "yes"]);
+});
+
+// The record that a process goes on with when the engine did not take the one of the compaction, and has neither a row of the
+// message nor its order: it came into the record behind what was said later.
+for (const [what, place] of [["the row", { isUnplaced: true }], ["any place", {}]] as const) {
+  for (const isFirst of [false, true]) {
+    test(`a message of which the record does not know ${what} is the one that only the log has${isFirst ? ", as the first of the record" : ""}`, () => {
+      const s = session();
+      const lost = say(s, "Fix the parser, and leave the lexer alone.");
+      compacted(s, 0);
+      s.log = emptyLog();
+      s.talk.push(agent("Fixed."));
+      const next = say(s, "Now the docs.");
+      const known = entry(lost.text, { id: "t0-lost", ...place });
+      const log = { ...emptyLog(), own: isFirst ? [known, next] : [next, known] };
+      const { own, places } = gather(log, s.talk);
+      expect(texts(own)).toEqual([lost.text, next.text]);
+      expect(own[0]!.id).toBe(known.id);
+      expect([...places]).toEqual([[3, [1]]]);
+    });
+  }
+}
+
+test("a message that was typed behind the log is not the one of the same words that the log has", () => {
+  const s = session();
+  say(s, "Go on.");
+  compacted(s, 0);
+  s.log = emptyLog();
+  s.talk.push(agent("Which one next?"));
+  interject(s, "Go on.");
+  say(s, "Now the docs.");
+  // It can have come into the record behind the next one.
+  for (const own of [s.log.own, [...s.log.own].reverse()]) {
+    expect(texts(gather({ ...s.log, own }, s.talk).own).sort()).toEqual(["Go on.", "Go on.", "Now the docs."]);
+  }
+});
+
+test("messages that the log has in another order than the record are there once, where the log has them", () => {
+  const s = session();
+  const [first, second, third] = ["Fix the parser.", "Leave the lexer alone.", "And the docs."].map(text => say(s, text)) as [Entry, Entry, Entry];
+  const before = s.log;
+  compacted(s, 0);
+  for (const own of [[second, first, third], [third, first, second], [third, second, first], [second, third, first]]) {
+    expect(texts(gather({ ...before, own }, s.talk).own)).toEqual([first.text, second.text, third.text]);
+  }
+});
+
+test("a reply that the record has at another place than the log is the same where both answer the same", () => {
+  const s = session();
+  say(s, "yes", { to: "Delete staging?" });
+  const brief = say(s, "Fix the parser, and leave the lexer alone.");
+  compacted(s, 0);
+  s.talk.push(agent("Done."));
+  const next = say(s, "Now write the docs for all of that, please.");
+  const [staging, production] = ["Delete staging?", "Drop production?"];
+  const found = (first: Entry, to?: string) =>
+    gather({ ...emptyLog(), own: [first, entry("yes", { id: "t0-yes", ...(to ? { to } : {}) })] }, s.talk).own.map(e => [e.text, e.to]);
+  const [one, two, three] = [["yes", staging], [brief.text, undefined], [next.text, undefined]];
+  for (const first of [brief, next]) {
+    expect(found(first, staging)).toEqual([one, two, three]);
+    expect(found(first, production).filter(([text]) => text === "yes")).toEqual([one, ["yes", production]]);
+  }
+  // Of a record from before the log it is that one, though it does not say what it answers. Of one that began behind it, a short
+  // word can be another.
+  expect(found(brief).filter(([text]) => text === "yes").length).toBe(1);
+  expect(found(next).filter(([text]) => text === "yes").length).toBe(2);
 });
 
 test("a message that the log has is not looked for behind it", () => {

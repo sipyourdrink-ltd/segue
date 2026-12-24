@@ -48,7 +48,7 @@ type Settings = { model: string; effort: (typeof EFFORTS)[number]; censusCommand
 // say which session it is; `home` is the one that it named last then, if any, and `rows` are the messages of a compaction
 // that stand for its session.
 type Memory = {
-  sid: string; home: string; rows?: ReadonlySet<string>; handoffDir: string; whole: Map<string, string>; chars: number;
+  sid: string; stay: Stay; rows?: ReadonlySet<string>; handoffDir: string; whole: Map<string, string>; chars: number;
   mine?: { log: Log; version: number } | undefined; heard?: Log | undefined; over?: Log | undefined; landing: number; unread: Log["files"]; open: Map<Row[], string>; order: Map<string, number>;
   queue: Promise<unknown>; past?: ReadonlySet<string> | undefined; was?: { log: string; heard: Log }[];
   // The words that the last log closes for no more than a message on its way, and which submission that was.
@@ -56,6 +56,11 @@ type Memory = {
   // The hash of the agent's last words, where the last compaction found that no later reply is one to them.
   closed?: string | undefined;
 };
+
+// The process is in one session after another, and a call belongs to the one in which it began. `sid` is that session's name,
+// once any answer during the stay gave it, or its end did. `before` is the session that ended last, for as long as the host may
+// still give its name: until `settled`.
+type Stay = { sid: string; before: string; settled?: Promise<void>; isOver: boolean; named: Promise<string>; name: (sid: string) => void };
 
 // Where a message stands in the card: its first and its last line, how much of it that is, how much there is to read, and
 // up to which line that is no more than is asked for at once.
@@ -126,6 +131,9 @@ const TAKING_MS = 50;
 const CALL_TRIES = 100;
 const AGAIN_TRIES = 10;
 const NAMING_TRIES = 200;
+const NAMING_ASKS = 5;
+const NAMING_PAUSE_MS = 2_000;
+const LEAVING_MS = 1_000;
 const CARD_TRIES = 600;
 // How many of the newest messages are looked at for what a reply answers.
 const RECENT = 8;
@@ -327,8 +335,8 @@ function sectionsIn(card: string): string[] {
 // of the rendered card sees outside every list, quote and code block, so this reads as much of CommonMark as decides that:
 // which list items and block quotes a line goes on with, and in them fences and indented code. A fence ends with its
 // container. Every other line is blanked, but for running text, so that every place stays where it was. A card that is
-// indented far enough to be code as a whole has that for its margin, unless the text is read `asWritten`. `open` is a fence
-// outside every container that nothing closed, and `at` the line that opened it.
+// indented far enough to be code as a whole has that for its margin; with the margin "" it is read as written. `open` is a
+// fence outside every container that nothing closed, and `at` the line that opened it.
 const FENCE = /^(`{3,}(?=[^`]*$)|~{3,})/;
 const ITEM = /^([-*+]|\d{1,9}[.)])( +|$)/;
 const RULE = /^([-*_])(?: *\1){2,} *$/;
@@ -337,13 +345,22 @@ const CODE = /^(?: {4}| {0,3}\t)/;
 const DEEPEST = 16;
 const columns = (line: string): string => line.split("\t").reduce((out, part) => out + " ".repeat(4 - (out.length % 4)) + part);
 // How far a card is indented as a whole: as far as its goal, and where that stands there more than once, as the one furthest out.
-// A goal that a fence quotes, in a message of the user too, is not one of them.
+// A goal that a fence quotes, in a message of the user too, is not one of them. A fence that is indented with the card opens
+// nothing as written: what it takes in is read from the goal before it, and counts where the fence is closed at that margin.
 const marginOf = (text: string): string => {
-  const { quoted } = scan(text, true);
-  const margins = text.split("\n").flatMap((line, i) => (quoted.has(i) ? [] : line.match(/^[ \t]*(?=(?:<handoff>[ \t]*)?## Goal and repo\b)/) || []));
-  return margins.reduce((out, margin) => (columns(margin).length < columns(out).length ? margin : out), margins[0] ?? "");
+  const lines = text.split("\n");
+  const { quoted } = scan(text, "");
+  const inBlock = new Set<number>();
+  const margins = new Set<string>();
+  lines.forEach((line, i) => {
+    const margin = quoted.has(i) || inBlock.has(i) ? undefined : line.match(/^[ \t]*(?=(?:<handoff>[ \t]*)?## Goal and repo\b)/)?.[0];
+    if (margin === undefined || margins.has(margin)) return;
+    margins.add(margin);
+    if (CODE.test(margin)) for (const k of scan(lines.slice(i).join("\n"), margin).closed) inBlock.add(i + k);
+  });
+  return [...margins].reduce((out, margin) => (columns(margin).length < columns(out).length ? margin : out), [...margins][0] ?? "");
 };
-function scan(text: string, asWritten = false): { own: string; open: string; at: number; quoted: ReadonlySet<number> } {
+function scan(text: string, margin = marginOf(text)): { own: string; open: string; at: number; quoted: ReadonlySet<number>; closed: number[] } {
   // The containers that are open, outermost first: 0 is a block quote, a number the columns that an item's text stands in.
   const inside: number[] = [];
   // The innermost is an item with nothing in it yet: a blank line ends it.
@@ -353,9 +370,9 @@ function scan(text: string, asWritten = false): { own: string; open: string; at:
   let isLink = false;
   let open = "";
   let at = 0;
-  // The lines that a fence takes in.
+  // The lines that a fence takes in, and those of a fence that is opened and closed at the margin.
   const quoted = new Set<number>();
-  const margin = asWritten ? "" : marginOf(text);
+  const closed: number[] = [];
   const blank = (line: string) => line.replace(/[^\r]/g, " ");
   const own = text.split("\n").map((line, i) => {
     const whole = line.replace(/\r$/, "");
@@ -374,8 +391,11 @@ function scan(text: string, asWritten = false): { own: string; open: string; at:
     const isAll = depth === inside.length;
     if (open && isAll) {
       const end = rest.match(/^ {0,3}(`{3,}|~{3,}) *$/)?.[1];
-      if (end && end[0] === open[0] && end.length >= open.length) open = "";
       quoted.add(i);
+      if (end && end[0] === open[0] && end.length >= open.length) {
+        open = "";
+        if (whole.startsWith(margin)) for (let k = at; k <= i; k++) closed.push(k);
+      }
       return blank(line);
     }
     open = "";
@@ -427,7 +447,7 @@ function scan(text: string, asWritten = false): { own: string; open: string; at:
     isRunning = kind === "text";
     return (kind === "heading" && !inside.length) || (kind === "text" && !CODE.test(said)) ? line : blank(line);
   }).join("\n");
-  return { own, open: inside.length ? "" : open, at, quoted };
+  return { own, open: inside.length ? "" : open, at, quoted, closed };
 }
 
 // A small model also puts the whole card between fences. The one right before the card's first heading quotes nothing.
@@ -446,7 +466,7 @@ const trimmed = (text: string): string => text.replace(/^(?:[ \t\r]*\n)+/, "").t
 function closedUp(card: string): string {
   const last = scan(card);
   const kept = last.open && last.at === card.split("\n").length - 1 ? card.slice(0, Math.max(0, card.lastIndexOf("\n"))).trimEnd() : card;
-  const { open } = scan(kept, true);
+  const { open } = scan(kept, "");
   return open ? `${kept}\n${open}` : kept;
 }
 
@@ -662,19 +682,78 @@ async function clockNow($: Engine): Promise<number> {
   try { return Number(await inTime($, $.clock.now(), "clock.now")) || 0; } catch (_) { return 0; }
 }
 
-// The session that the host named last, to whatever call.
-let latest = "";
-async function sessionId($: Engine, asked = askedId($)): Promise<string> {
-  try {
-    const sid = await inTime($, asked, "session.id");
-    latest = sid || latest;
-    return sid;
-  } catch (_) { return ""; }
+function newStay(before = ""): Stay {
+  let done: (sid: string) => void;
+  const named = new Promise<string>(resolve => { done = resolve; });
+  const it: Stay = { sid: "", before, isOver: false, named, name: sid => { it.sid ||= sid; if (it.sid) done(it.sid); } };
+  return it;
+}
+let stay = newStay();
+// Whether the host says when a session ends. Where one went over to another without a word, a call is only of the session that
+// the answer to its own question names.
+let isTold = true;
+const here = (): Stay => (isTold ? stay : newStay());
+function leave(sid: string): void {
+  if (stay.sid && stay.sid !== sid) isTold = false;
+  stay.isOver = true;
+  stay.name(sid);
+  stay = newStay(sid);
+  // The name of the next one is waited for like the first: what the host has left without an answer was about this one.
+  silent.delete("session.id");
+}
+// For a moment after its end the host still runs the session that ended: its name, its store and its messages are what it gives.
+// That is over with another name, or after a second; a host without a timer has moved by the time it says so.
+function moved($: Engine, at: Stay): Promise<unknown> {
+  const settle = () => { at.before = ""; };
+  at.settled ??= (async () => $.clock.sleep(LEAVING_MS))().then(settle, settle);
+  return Promise.race([at.named, at.settled]);
+}
+// The stay in which something is read from now on.
+async function arrived($: Engine): Promise<Stay> {
+  while (stay.before && !stay.sid) await moved($, stay);
+  return stay;
+}
+
+// The session in which this is asked; empty where the host does not say it in time, and has not said it during the stay.
+async function sessionId($: Engine, at = here()): Promise<string> {
+  // The answer to another call's question names the stay too. One that has its name is asked for again: a host can go over to
+  // another session without a word.
+  const asked = isTold && !at.sid ? Promise.race([askedId($, at), at.named]) : askedId($, at);
+  try { return await inTime($, asked, "session.id"); } catch (_) { return isTold ? at.sid : ""; }
 }
 // The host can refuse a call, or name none, so it is asked twice. Both at once: after a refusal another session can be running.
-async function askedId($: Engine): Promise<string> {
+async function askedId($: Engine, at: Stay): Promise<string> {
   const ask = async () => String(await $.session.id() || "") || Promise.reject(new Error("no name"));
-  return Promise.any([ask(), ask()]);
+  // The second after an end counts from the first question on, and not from its answer, which may never come.
+  if (at.before) void moved($, at);
+  // The name of the session that ended says nothing then, however late the answer comes.
+  const both = async () => {
+    const { before } = at;
+    const sid = await Promise.any([ask(), ask()]);
+    return sid === before ? "" : sid;
+  };
+  let sid = await both();
+  // Asked after a second, it is that one again.
+  while (!sid && !at.sid && !at.isOver) {
+    await Promise.race([moved($, at), $.clock.sleep(TAKING_MS)]);
+    sid = await both();
+  }
+  // It ended meanwhile: the host said then which one it was.
+  if (at.isOver || !sid) return at.sid;
+  if (at.sid && at.sid !== sid) {
+    leave(sid);
+    return sid;
+  }
+  at.name(sid);
+  return sid;
+}
+// Until the stay has a name: from the question it was given with or a later one, from that of another call, or from its end.
+// Where the session can change without a word, the answer to a later question may be about another.
+async function naming($: Engine, at: Stay): Promise<string> {
+  for (let i = 0; isTold && i < NAMING_ASKS && !at.sid; i++) {
+    await Promise.race([at.named, askedId($, at).catch(() => $.clock.sleep(NAMING_PAUSE_MS))]);
+  }
+  return at.named;
 }
 
 async function homeDir($: Engine): Promise<string> {
@@ -1320,51 +1399,74 @@ function preservedTail(messages: Messages, limit: number, isLeft: (m: Frozen<Ses
 }
 
 const memories = new Map<string, Memory>();
+// What went with each compaction of this process, the rows and the earlier logs, and the hash of its own log; the newest is
+// the last. One whose session the host did not name in time is among them: what was typed behind such a row was not taken
+// back with it.
+const landings: { log: string; rows: ReadonlySet<string>; logs: readonly string[] }[] = [];
+const logsIn = (messages: readonly Frozen<SessionMessage>[]): string[] => messages.filter(isLog).map(m => idOf(m.text || ""));
+// Whether the row went with a compaction whose log is one of these, or with an earlier one whose log went with that.
+function wentWith(row: string, logs: readonly string[]): boolean {
+  const there = new Set(logs);
+  for (const l of [...landings].reverse()) {
+    if (!there.has(l.log)) continue;
+    if (l.rows.has(row)) return true;
+    for (const log of l.logs) there.add(log);
+  }
+  return false;
+}
 // Which submission something was is so whosever session it is, and one of them can know the id where the next does not.
 const order = new Map<string, number>();
 // Without the id nobody can say whose session a call is of: what such a call knows is its own, and is kept nowhere.
-function memoryOf(sid: string, handoffDir: string, before = ""): Memory {
+function memoryOf(sid: string, handoffDir: string, at: Stay): Memory {
   let memory = memories.get(sid);
-  if (!memory) {
-    memory = { sid, home: sid || before, handoffDir, whole: new Map(), chars: 0, landing: 0, unread: [], open: new Map(), order, queue: Promise.resolve() };
+  if (memory) memory.stay = at;
+  else {
+    memory = { sid, stay: at, handoffDir, whole: new Map(), chars: 0, landing: 0, unread: [], open: new Map(), order, queue: Promise.resolve() };
     if (sid) memories.set(sid, memory);
   }
   return memory;
 }
-// The memory for a call, and the host's answer about its session: that can come after the call has gone on without it.
-async function asking($: Engine, handoffDir: string): Promise<{ memory: Memory; asked: Promise<string> }> {
-  const before = latest;
-  const asked = askedId($);
-  const sid = await sessionId($, asked);
-  return { memory: memoryOf(sid, handoffDir, before), asked };
+async function asking($: Engine, handoffDir: string): Promise<Memory> {
+  const at = here();
+  return memoryOf(await sessionId($, at), handoffDir, at);
 }
-// The memory for a compaction. Where the host does not say in time whose it is, the session that runs by then is taken for it
-// if the conversation there has any of its messages. Otherwise those stand for its session.
+// The memory for a compaction. Where the host does not say in time whose it is, that is waited for longer than by a prompt:
+// this process may know more of the session than the conversation has. A host that has left two such questions without an
+// answer is not waited for again. One that does not say when a session ends can have gone over to another: that one is taken
+// for it if the conversation there has any of its messages. Otherwise those stand for its session.
 async function compacting($: Engine, messages: Messages, handoffDir: string): Promise<Memory> {
-  const first = await sessionId($);
-  if (first) return memoryOf(first, handoffDir);
+  const at = here();
+  const tries = (silent.get("session.id") || 0) > 1 ? 1 : NAMING_TRIES;
+  const first = await sessionId($, at);
+  if (first) return memoryOf(first, handoffDir, at);
   const rows = namesOf(messages);
-  const sid = await sessionId($);
-  return sid && await hasAny($, rows) ? memoryOf(sid, handoffDir) : { ...memoryOf("", handoffDir), rows };
+  const sid = isTold ? await inTime($, naming($, at), "", tries).catch(() => "") : await sessionId($, at);
+  return sid && (isTold || await hasAny($, rows)) ? memoryOf(sid, handoffDir, at) : { ...memoryOf("", handoffDir, at), rows };
 }
-// Whether the running session's conversation has any of these messages, as far as the host tells.
-async function hasAny($: Engine, rows: ReadonlySet<string>): Promise<boolean> {
+// Whether the running session's conversation has any of these messages. A host that does not tell has not changed the session
+// as far as it says so.
+async function hasAny($: Engine, rows: ReadonlySet<string>, isSame = false): Promise<boolean> {
   const now = rows.size ? await inTime($, conversationNow($)).catch(() => undefined) : undefined;
-  return !now?.names || [...rows].some(name => now.names!.has(name));
+  return now?.names ? [...rows].some(name => now.names!.has(name)) : isSame;
 }
 // The store and the messages that the host gives are the running session's. A hook that ends after /clear or /resume would take
-// another's for its own: it asks which one runs once it has them, and again before it writes.
-async function isAtHome($: Engine, memory: Memory): Promise<boolean> {
-  if (memory.rows) return hasAny($, memory.rows);
-  const running = memory.home && await sessionId($);
-  return !running || running === memory.home;
+// another's for its own: it asks which one runs once it has them, and again before it writes. They are of the stay in which the
+// reading began, `from`, if that is not over. Without an answer it is the same session for as long as the host has not said
+// that it ended.
+async function isAtHome($: Engine, memory: Memory, from?: Stay): Promise<boolean> {
+  const at = from || await arrived($);
+  const isSame = () => isTold && stay === at && memory.stay === at;
+  if (memory.rows) return await hasAny($, memory.rows, isSame()) && (!isTold || stay === at);
+  const running = await sessionId($);
+  if (!running) return isSame();
+  return running === homeOf(memory) && (!isTold || stay === at);
 }
 // What a call without the id could not put into the engine's record goes to the session that the host names after all. It is
 // waited for so long like one that is being recorded; the name can come later still.
-async function adopt($: Engine, nobodys: Memory, asked: Promise<string>): Promise<void> {
+async function adopt($: Engine, nobodys: Memory): Promise<void> {
   const { heard } = nobodys;
-  const adopted = asked.then(async sid => {
-    const memory = memoryOf(sid, nobodys.handoffDir);
+  const adopted = naming($, nobodys.stay).then(async sid => {
+    const memory = memories.get(sid) || memoryOf(sid, nobodys.handoffDir, nobodys.stay);
     for (const [id, text] of nobodys.whole) remember(memory, id, text);
     if (!heard) return;
     // A compaction can have ended meanwhile that began with its row.
@@ -1384,7 +1486,8 @@ async function adopt($: Engine, nobodys: Memory, asked: Promise<string>): Promis
   }
 }
 // Whether what is of the one can be of the other's session.
-const mayShare = (of: Memory | undefined, memory: Memory): boolean => !of?.sid || !memory.sid || of === memory;
+const homeOf = (memory: Memory | undefined): string => memory?.sid || memory?.stay.sid || "";
+const mayShare = (of: Memory | undefined, memory: Memory): boolean => !homeOf(of) || !homeOf(memory) || homeOf(of) === homeOf(memory);
 // Those that are being recorded, and in whose. `strangers` has the ones on their way whose session is not known, with what was
 // typed, like a session's `open`: a row that reads like one of them is its, and not that of a message sent here.
 const taking = new Map<Promise<void>, Memory>();
@@ -1416,9 +1519,10 @@ function firstNew(compaction: object): number {
 // or a resume brings the engine's record at a new version, and that one counts, with what it has not taken yet.
 async function readLog($: Engine, memory: Memory): Promise<{ log: Log; version: number | undefined }> {
   const without = () => ({ log: memory.mine?.log || memory.heard || emptyLog(), version: undefined });
-  // A call that knows of no session at all goes by the one that runs as it begins to read.
-  if (!memory.rows) memory.home ||= await sessionId($);
   let held: { value?: unknown; version: number };
+  const from = await arrived($);
+  // A host that does not say when a session ends can have gone over by the time it answers.
+  if (!isTold && !await isAtHome($, memory, from)) return without();
   try {
     held = await inTime($, $.state.get(LOG), "state.get");
   } catch (_) {
@@ -1430,7 +1534,7 @@ async function readLog($: Engine, memory: Memory): Promise<{ log: Log; version: 
   const { read, unread } = await filed($, memory, stored.files);
   // While a compaction is being put together, what it puts into the conversation is not there yet.
   const now = memory.landing || !(memory.over || memory.heard) ? undefined : await inTime($, conversationNow($)).catch(() => undefined);
-  const isMine = await isAtHome($, memory);
+  const isMine = await isAtHome($, memory, from);
   // What was written meanwhile is newer.
   if (memory.mine !== mine) return readLog($, memory);
   if (!isMine) return without();
@@ -1451,7 +1555,7 @@ async function conversationNow($: Engine): Promise<Shown | undefined> {
   const rows = all as readonly Named[];
   return {
     names: rows.every(nameOf) ? namesOf(rows) : undefined,
-    logs: rows.filter(m => m.role === "user" && (m.text || "").startsWith(LOG_PREFIX)).map(m => idOf(m.text)),
+    logs: logsIn(rows),
   };
 }
 
@@ -1474,7 +1578,7 @@ function takeBack(memory: Memory, now: Shown): void {
   const { names } = now;
   const own = heard.own.map(e => stood.get(e.id) || e).filter(e => {
     const row = e.isShown ? e.id : e.after?.startsWith("#") ? "" : e.after;
-    return !names || !row || names.has(row) || (isThere && past?.has(row));
+    return !names || !row || names.has(row) || (isThere && past?.has(row)) || wentWith(row, now.logs);
   });
   // Those by their place are behind the log that is not there.
   const others = isThere ? heard.others : [...was.others, ...heard.others.filter(name => otherIn(name).place === undefined)];
@@ -1652,6 +1756,7 @@ const namesOf = (messages: readonly Named[]): Set<string> =>
 // The newest messages of the conversation, and the last of them by name. A host that does not know how to give a few gives
 // them all. Where those have no names, it is how many there are.
 async function newest($: Engine, memory: Memory): Promise<{ messages: readonly Named[]; after: string }> {
+  const from = await arrived($);
   let got: unknown;
   try { got = await inTime($, $.session.messages({ last: RECENT }), "session.messages"); } catch (_) { /* asked again below, for all of them */ }
   let messages = Array.isArray(got) ? got as readonly Named[] : undefined;
@@ -1662,7 +1767,7 @@ async function newest($: Engine, memory: Memory): Promise<{ messages: readonly N
       if (Array.isArray(all)) messages = all as readonly Named[];
     } catch (_) { /* a host that does not give them: the compaction looks in its own transcript */ }
   }
-  if (!await isAtHome($, memory)) return { messages: [], after: "" };
+  if (!await isAtHome($, memory, from)) return { messages: [], after: "" };
   return { messages: messages || [], after: name || nameOf(messages?.[messages.length - 1]) || (messages ? `#${messages.length}` : "") };
 }
 
@@ -1795,7 +1900,8 @@ async function joinedWith($: Engine, e: Input, memory: Memory): Promise<Base> {
   // What was not recorded yet as the compaction began can have come into the transcript behind these messages. It was not
   // taken back: it goes behind the compaction, like all that comes in meanwhile, and what was said after it does too. So
   // does what was said after a message that the record still lacks.
-  const there = new Set([...namesOf(e.messages), ...readIn(log.own, e.messages)]);
+  const logs = logsIn(e.messages);
+  const there = new Set([...namesOf(e.messages), ...readIn(log, e.messages), ...log.own.map(m => m.id).filter(id => wentWith(id, logs))]);
   const turns = new Set(log.own.map(m => memory.order.get(m.id)));
   const isAhead = heardAfter(memory, Math.min(...open.filter(turn => !turns.has(turn))));
   const behind = log.own.findIndex(m => !there.has(m.id) && ((m.isShown && isNew(m.id)) || isAhead(m.id)));
@@ -1877,10 +1983,10 @@ async function handOver($: Engine, e: Input, settings: Settings, memory: Memory,
   const ask: Ask = async request => {
     try {
       const r = await $.model.complete({ model, ...request }, ...(givenUp.signal ? [{ signal: givenUp.signal }] : []));
-      if (!r.isAnswered) return { why: r.reason };
-      spent.in += r.usage.input_tokens;
-      spent.out += r.usage.output_tokens;
-      return { text: r.text, why: "" };
+      // A reply with no text costs tokens too.
+      spent.in += r.usage?.input_tokens || 0;
+      spent.out += r.usage?.output_tokens || 0;
+      return r.isAnswered ? { text: r.text, why: "" } : { why: r.reason };
     } catch (err) {
       return { why: `error: ${err}` };
     }
@@ -2112,7 +2218,11 @@ async function land(
       await changeLog($, memory, now => undone(now, from, recorded.landed), () => undefined);
     }
     if (givenUp.is()) memory.past = past;
-    else memory.was = [...memory.was || [], { log: landed.log, heard: recorded.heard }].slice(-COMPACTIONS_KEPT);
+    else {
+      memory.was = [...memory.was || [], { log: landed.log, heard: recorded.heard }].slice(-COMPACTIONS_KEPT);
+      landings.push({ log: landed.log, rows: namesOf(e.messages), logs: logsIn(e.messages) });
+      landings.splice(0, landings.length - COMPACTIONS_KEPT);
+    }
     return { log, rest };
   } finally {
     memory.landing -= 1;
@@ -2159,6 +2269,16 @@ export const register: Register = (on, options) => {
     tailLimit: Math.floor(number(given.preserveTailMessages, DEFAULT_PRESERVE_TAIL_MESSAGES)),
   };
 
+  // What the plugin knows of the running session it has from the hooks below.
+  stay = newStay();
+  isTold = true;
+
+  // /clear, /resume: the host says that the session ends before it goes over to the next.
+  on("session.end", async (_$, e, next) => {
+    leave(String(e.sessionId || ""));
+    return await next(e);
+  }).catch((_$, e, next) => next(e));
+
   // Every prompt is recorded once it has entered the session, with where it came from and which row of the transcript it
   // became. A message typed while a turn is running is seen nowhere else: the transcript given to a compaction hook leaves
   // it out.
@@ -2169,7 +2289,7 @@ export const register: Register = (on, options) => {
     coming.set(turn, undefined);
     if (authorFor(e, wordsOf(e.origin, String(e.text || ""))) !== "other") theirs.add(turn);
     try {
-      const { memory, asked } = await asking($, settings.handoffDir);
+      const memory = await asking($, settings.handoffDir);
       coming.set(turn, memory);
       const rows: Row[] = [];
       for (const open of memory.sid ? [memory.open] : [memory.open, strangers]) open.set(rows, String(e.text || ""));
@@ -2179,7 +2299,7 @@ export const register: Register = (on, options) => {
       const taken = take($, memory, e, String((r && typeof r.text === "string" ? r.text : e.text) || ""), rows, turn);
       taking.set(taken, memory);
       try { await taken; } finally { taking.delete(taken); }
-      if (!memory.sid) adopted = adopt($, memory, asked);
+      if (!memory.sid) adopted = adopt($, memory);
       return r;
     } finally {
       if (adopted) void adopted.finally(landed);
@@ -2194,7 +2314,7 @@ export const register: Register = (on, options) => {
   on("session.append", { door: ["prompt", "command"] }, async ($, e, next) => {
     const { message: m, uuid, agentId } = e;
     if (agentId || m.type !== "user" || m.isMeta || !uuid) return await next(e);
-    const memory = memoryOf(await sessionId($), settings.handoffDir);
+    const memory = await asking($, settings.handoffDir);
     const row: Row = { id: rowId(uuid), text: textOf(m.content) };
     const alike = (open: ReadonlyMap<Row[], string>) => [...open].flatMap(([rows, typed]) => (says(row.text, typed) ? [rows] : []));
     const strange = alike(strangers);
@@ -2216,7 +2336,7 @@ export const register: Register = (on, options) => {
   on("session.append", { door: "tool-result", origin: { kind: "tool", tool: "AskUserQuestion" } }, async ($, e, next) => {
     if (e.agentId) return await next(e);
     const turn = submissions += 1;
-    const { memory, asked } = await asking($, settings.handoffDir);
+    const memory = await asking($, settings.handoffDir);
     for (const { type, tool_use_id: id, is_error: isError, content } of e.message.content) {
       if (type !== "tool_result" || isError || typeof id !== "string") continue;
       const said = dialogAnswers(textOf(content));
@@ -2227,7 +2347,7 @@ export const register: Register = (on, options) => {
       if (memory.sid) recordLater(memory, change);
       else await record($, memory, change);
     }
-    if (memory.heard && !memory.sid) void adopt($, memory, asked);
+    if (memory.heard && !memory.sid) void adopt($, memory);
     return await next(e);
   }).catch((_$, e, next) => next(e));
 

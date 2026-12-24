@@ -594,31 +594,10 @@ function itemsIn(messages: readonly Message[], base: number): Item[] {
 /** Whether the person has answered in a question dialog among `messages`, be that answer in the record or not. */
 export const isAnsweredInDialog = (messages: readonly Message[]): boolean => itemsIn(messages, 0).some(i => i.isDialog);
 
-/** The ids of those in `own` whose row the host never named, and that `messages` have by what they read: each message for one of them. */
-export function readIn(own: readonly Entry[], messages: readonly Message[]): ReadonlySet<string> {
-  const known = new Set(own.map(e => e.id));
-  const free = new Map<string, number>();
-  for (const item of itemsIn(messages, 0)) {
-    if (!known.has(item.id)) for (const sum of new Set(item.readings.map(r => r.sum))) free.set(sum, (free.get(sum) || 0) + 1);
-  }
-  return new Set(own.filter(e => {
-    const sum = e.given || e.sum;
-    const left = e.isUnplaced ? free.get(sum) || 0 : 0;
-    if (left) free.set(sum, left - 1);
-    return left > 0;
-  }).map(e => e.id));
-}
-
-/**
- * The record joined with the transcript. The record says which messages are the person's: the transcript has notices and
- * other agents' messages in the same role, and lacks what was typed while a turn was running. The transcript gives the
- * order, the whole of a message that the record had to cut, and what was said while segue was not there; that is added
- * with a note that nobody vouched for it. `whole` are the texts that this process has whole, by id. `isAtRest` is a
- * compaction between two turns: every message that has a row is there then.
- */
-export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMap<string, string> = new Map(), isAtRest = false, isUnsure = false): Gathered {
-  const { at: logAt, base, isOwn } = logIn(log, messages);
-  const items = itemsIn(messages, base);
+// What the record says of the transcript's messages before any of them is looked for by its text: its own by the row, or by
+// the place behind the log, and somebody else's by name and by place. The places that the record has are those behind its
+// own log: `isOther` says that another one is there. Each message of the transcript is taken once.
+function pinned(log: Log, items: readonly Item[], base: number, isOther: boolean) {
   const byId = new Map(items.filter(i => i.id).map(i => [i.id, i]));
   const byPlace = new Map<number, Item[]>();
   for (const item of items) byPlace.set(item.at - base, [...(byPlace.get(item.at - base) || []), item]);
@@ -638,12 +617,9 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
     hosts.add(item.at);
   };
 
-  // By the row, by the place behind the log, and only then by the text: a host may give a row another name. The places that
-  // the record has are those behind its own log.
-  const isOther = logAt >= 0 && !isOwn;
   for (const e of log.own) if (!claim(e, byId.get(e.id)) && !isOther) claim(e, itemAt(e.below, e.given || e.sum));
-  // Somebody else's rows are taken out by name and by place before anything is looked for by its text: the person's "yes"
-  // is not found in a scheduled one. One that is not there yet, for it came as the compaction began, is waited for once.
+  // Somebody else's rows are taken out before anything is looked for by its text: the person's "yes" is not found in a
+  // scheduled one. One that is not there yet, for it came as the compaction began, is waited for once.
   const foreign: string[] = [];
   const awaited: string[] = [];
   for (const name of log.others) {
@@ -653,6 +629,34 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
     else foreign.push(sum);
     if (row && !item && !isAwaited) awaited.push(`+${name}`);
   }
+  return { itemAt, found, hosts, claim, hide, foreign, awaited };
+}
+
+/**
+ * The ids of those in the record whose row the host never named, and that `messages` have by what they read: each message
+ * for one of them, and none that the record knows to be another one's.
+ */
+export function readIn(log: Log, messages: readonly Message[]): ReadonlySet<string> {
+  const { at, base, isOwn } = logIn(log, messages);
+  const items = itemsIn(messages, base);
+  const { claim } = pinned(log, items, base, at >= 0 && !isOwn);
+  const reads = (e: Entry) => items.find(i => !i.isTaken && i.readings.some(r => r.sum === (e.given || e.sum)));
+  return new Set(log.own.filter(e => e.isUnplaced && claim(e, reads(e))).map(e => e.id));
+}
+
+/**
+ * The record joined with the transcript. The record says which messages are the person's: the transcript has notices and
+ * other agents' messages in the same role, and lacks what was typed while a turn was running. The transcript gives the
+ * order, the whole of a message that the record had to cut, and what was said while segue was not there; that is added
+ * with a note that nobody vouched for it. `whole` are the texts that this process has whole, by id. `isAtRest` is a
+ * compaction between two turns: every message that has a row is there then.
+ */
+export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMap<string, string> = new Map(), isAtRest = false, isUnsure = false): Gathered {
+  const { at: logAt, base, isOwn } = logIn(log, messages);
+  const items = itemsIn(messages, base);
+  // By the row, by the place behind the log, and only then by the text: a host may give a row another name.
+  const isOther = logAt >= 0 && !isOwn;
+  const { itemAt, found, hosts, claim, hide, foreign, awaited } = pinned(log, items, base, isOther);
   // Messages by what they read, those that read alike in their order.
   const byText = (list: readonly Item[]) => {
     const out = new Map<string, Item[]>();
@@ -727,15 +731,33 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
     const isWitness = late.some(l => owners.has(l.item!));
     const isSince = (e: Entry) => (rows.get(e.after || "") ?? -1) >= logAt;
     // Those of a place are never apart, and all else is less than one of them; what only may be the same is less than any.
-    const pairs = aligned(log.own, [...lines, ...behind().map(item => ({ item }))], found, (e, { e: line, item, isLate, isLeft }) => {
+    const isInLog = (e: Entry, { e: line, isLate }: Line) => line!.sum === e.sum && (isLate ? isWitness || !isSince(e) : isOlder && !isSince(e));
+    const inOrder = aligned(log.own, [...lines, ...behind().map(item => ({ item }))], found, (e, l) => {
+      const { e: line, item, isLeft } = l;
       const at = found.get(e);
       if (at || (item && owners.has(item))) return at === item ? SURE : 0;
       if (isLeft) return isOlder && !isSince(e) ? 1e-3 : 0;
-      const isSame = !line ? (isInTranscript(e) || e.isUnplaced) && reads(item!, e)
-        : line.sum === e.sum && (isLate ? isWitness || !isSince(e) : isOlder && !isSince(e));
+      const isSame = !line ? (isInTranscript(e) || e.isUnplaced) && reads(item!, e) : isInLog(e, l);
       // Of those that read alike it is rather one of the log than one behind it, and the one that answers the same.
       return isSame ? 1 + Math.max(e.text.length, line?.text.length || 0) + (line && (line.to || "") === (e.to || "") ? 0.5 : 0) : 0;
     });
+    // The record has the messages as they were sent, or as they came into it, and the log by the rows that they stood behind: one
+    // that is left over in both is the same, and stands where the log has it. Of a message with a row that is not in the
+    // transcript, the order of the record says whether the row is gone or still to come. Of any other it says nothing: no
+    // message behind the log is that one, and only the place that it was typed at can say that it came later. A short reply
+    // without a place can be another one.
+    const over = inOrder.flatMap(([e, l]) => (e && !l && !found.has(e) ? [e] : []));
+    const inFront = new Set(first < 0 ? log.own : log.own.slice(0, first));
+    const isOld = (e: Entry, line: Entry) =>
+      (e.after ? isBefore(e.after) : e.isUnplaced || !isShortReply(e.text) || Boolean(e.to && e.to === line.to));
+    const isSame = (e: Entry, l: Line) => l.e!.sum === e.sum && (!e.to || !l.e!.to || e.to === l.e!.to) &&
+      (isInTranscript(e) ? inFront.has(e) && isInLog(e, l) : isInLog(e, l) || (!l.isLate && isOld(e, l.e!)));
+    const laid = inOrder.map(([e, l]): Pair => {
+      if (e || !l?.e || (l.item && owners.has(l.item))) return [e, l];
+      const same = over.findIndex(m => isSame(m, l));
+      return [same < 0 ? undefined : over.splice(same, 1)[0], l];
+    });
+    const pairs = laid.filter(([e, l]) => l || !e || found.has(e) || over.includes(e));
     for (const [e, l] of pairs) {
       if (!e || !l?.item) continue;
       l.item.isTaken = true;
