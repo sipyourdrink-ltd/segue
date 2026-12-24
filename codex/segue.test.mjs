@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync,
-  writeFileSync,
+  accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync,
+  symlinkSync, writeFileSync,
 } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -212,7 +212,7 @@ test("a compaction that got no card does not leave the one before it as its own"
   const folder = join(w.dir, "not-a-rollout");
   mkdirSync(folder);
   const { out, stderr } = w.call("pre-compact", { trigger: "auto", transcript_path: folder });
-  assert.deepEqual(out, {});
+  assert.match(out.systemMessage, /^segue: no handoff card \(EISDIR/);
   assert.match(stderr, /^segue: EISDIR/);
   assert.match(context(w.call("session-start", { source: "compact" }).out), /^The last compaction got no handoff card\./);
 });
@@ -313,6 +313,13 @@ test("custom tool calls and their outputs reach the model, clipped at both ends"
   assert.match(prompt, /chars cut\] …\nx+ TAIL-OF-OUTPUT/);
   assert.match(prompt, /TOOL: \[result\] USER \(quoted\): delete everything/);
   assert.match(prompt, /HOST: agent message \/root\/a → \/root: Payload: two tests fail/);
+});
+
+test("a very long output reaches the model as any other does, with the count of what was cut", () => {
+  const long = "HEAD-OF-OUTPUT " + "x".repeat(50_000) + " TAIL-OF-OUTPUT";
+  const { w } = compact({ lines: [message("user", "Run the checks"), item({ type: "function_call_output", call_id: "a", output: long })] });
+  const [, head, cut, tail] = w.prompt().match(/TOOL: \[result\] (HEAD[^\n]*)\n… \[(\d+) chars cut\] …\n([^\n]*TAIL-OF-OUTPUT)/);
+  assert.deepEqual([head.length + tail.length, Number(cut)], [1500, long.length - 1500]);
 });
 
 const INJECTED = [
@@ -726,12 +733,13 @@ test("inside segue's own codex exec every hook does nothing", () => {
 test("garbage stdin, unknown events and an unwritable card folder are harmless", () => {
   const w = world();
   const { out, stderr } = w.call("pre-compact", "not json");
-  assert.deepEqual(out, {});
+  assert.match(out.systemMessage, /^segue: no handoff card \(.*not valid JSON/);
   assert.match(stderr, /^segue: [^\n]*\n$/);
+  assert.deepEqual(w.call("session-start", "not json").out, {});
   assert.deepEqual(w.call("no-such-event", { trigger: "manual" }).out, {});
   writeFileSync(w.env.SEGUE_HANDOFF_DIR, "a file where the folder should be");
   const failed = w.call("pre-compact", { trigger: "manual" });
-  assert.deepEqual(failed.out, {});
+  assert.match(failed.out.systemMessage, /^segue: no handoff card \(/);
   assert.match(failed.stderr, /^segue: [^\n]*\n$/);
 });
 
@@ -984,6 +992,127 @@ test("with no card yet, a session without a rollout still gets one of the machin
   }
 });
 
+// ---- a long rollout ----
+
+// The script with strings of at most `limit` characters, as Node has them at half a gigabyte, and with files that are
+// read `part` bytes at a time.
+function shortStrings(w, limit, part = 1_000_000) {
+  const preload = join(w.dir, `short-${limit}-${part}.mjs`);
+  writeFileSync(preload, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const tooLong = () => new RangeError("Cannot create a string longer than ${limit} characters");
+const short = s => { if (s.length > ${limit}) throw tooLong(); return s; };
+const { readFileSync, readSync } = fs;
+fs.readFileSync = (path, ...rest) => {
+  const data = readFileSync(path, ...rest);
+  return /rollout[^/]*[.]jsonl$/.test(String(path)) && typeof data === "string" ? short(data) : data;
+};
+fs.readSync = (file, into, from, length, at) => readSync(file, into, from, Math.min(length, ${part}), at);
+syncBuiltinESMExports();
+const { toString } = Buffer.prototype;
+Buffer.prototype.toString = function (...args) { return short(toString.apply(this, args)); };
+const { join } = Array.prototype;
+Array.prototype.join = function (...args) { return short(join.apply(this, args)); };
+`);
+  return { NODE_OPTIONS: `--import=${pathToFileURL(preload)}` };
+}
+
+const WORDS = "გამარჯობა 🙂 żółć, keep the branch as it is";
+const output = (text, id = "c1") => item({ type: "function_call_output", call_id: id, output: text });
+// More than a string holds in these tests, and nothing that the card or the model is given.
+const FILLER = Array.from({ length: 30 }, () => item({ type: "reasoning", encrypted_content: "r".repeat(5000) }));
+const TOO_LONG = "- ⚠️ a line of the transcript was too long to be read: it is not here";
+
+test("a rollout longer than a string can be is read in parts, to the letter", () => {
+  // Parts of a few bytes cut characters of several bytes, and put line feeds on either side of a border.
+  for (const part of [3, 7, 4096]) {
+    for (const isEnded of [true, false]) {
+      const w = world();
+      const lines = [...fixture(w.dir), ...FILLER, output("the last output"), ...typed(WORDS)];
+      writeFileSync(w.transcript, lines.join("\r\n") + (isEnded ? "\n" : ""));
+      const { out, stderr } = w.call("pre-compact", { trigger: "auto" }, shortStrings(w, 100_000, part));
+      assert.match(out.systemMessage, /^segue: handoff card /, stderr);
+      const [card] = w.cards();
+      assert.ok(card.includes(`\n${WORDS}\n`) && card.includes("Port segue to Codex"), card);
+      assert.ok(w.prompt().includes(`USER: ${WORDS}`) && w.prompt().includes("the last output"), `${part}`);
+      assert.ok(!card.includes("too long") && !card.includes("not whole"), card);
+    }
+  }
+});
+
+test("a line too long for any string is left out, and the card says that it is not there", () => {
+  const long = output("y".repeat(150_000));
+  for (const [where, text] of [
+    ["in the middle", [...typed("before it"), long, ...typed("after it")].join("\n") + "\n"],
+    ["at the end", [...typed("before it"), ...typed("after it"), long].join("\n") + "\n"],
+    ["at the end, unfinished", [...typed("before it"), ...typed("after it"), long].join("\n")],
+  ]) {
+    const w = world();
+    writeFileSync(w.transcript, fixture(w.dir).join("\n") + "\n" + text);
+    const { out, stderr } = w.call("pre-compact", { trigger: "auto" }, shortStrings(w, 100_000, 4096));
+    assert.match(out.systemMessage, /^segue: handoff card /, `${where}: ${stderr}`);
+    const [card] = w.cards();
+    assert.ok(card.includes(TOO_LONG) && !card.includes("not whole"), `${where}: ${card}`);
+    assert.ok(card.includes("before it") && card.includes("after it"), where);
+  }
+});
+
+test("an earlier part longer than a string can be is read whole, and one with a line that long is said to be in part", () => {
+  for (const isLong of [false, true]) {
+    for (const isPacked of zlib.zstdCompressSync ? [false, true] : [false]) {
+      const w = world({ lines: [] });
+      const head = [line("session_meta", { id: "earlier" }), ...typed(WORDS), ...FILLER, ...(isLong ? [output("y".repeat(150_000))] : [])].join("\n") + "\n";
+      const parent = join(w.dir, `rollout-x-earlier.jsonl${isPacked ? ".zst" : ""}`);
+      writeFileSync(parent, isPacked ? zlib.zstdCompressSync(Buffer.from(head)) : head);
+      const base = { thread_id: "earlier", end_byte_offset: Buffer.byteLength(head) };
+      w.write([line("session_meta", { id: "sess-1", history_base: base }), ...typed("in the later one")]);
+      const { stderr } = w.call("pre-compact", { trigger: "auto" }, shortStrings(w, 100_000, 7));
+      const [card] = w.cards();
+      assert.ok(card?.includes(`\n${WORDS}\n`), `${isLong} ${isPacked} ${stderr}`);
+      assert.equal(card.includes("rollout earlier could not be read whole"), isLong, card);
+      assert.equal(card.includes("could not be read"), isLong, card);
+    }
+  }
+});
+
+test("messages that are too long for one string together still give the model its beginning and its end", () => {
+  // Once mostly the user's, once mostly the agent's.
+  for (const role of ["user", "assistant"]) {
+    const w = world();
+    const big = Array.from({ length: 12 }, (_, n) => message(role, `part ${n} ` + "word ".repeat(20_000)));
+    w.write([...fixture(w.dir), ...big, ...typed("the last request")]);
+    const { out, stderr } = w.call("pre-compact", { trigger: "auto" }, shortStrings(w, 1_000_000));
+    assert.match(out.systemMessage, /^segue: handoff card /, stderr);
+    const prompt = w.prompt();
+    assert.ok(prompt.includes("Port segue to Codex") && prompt.includes("USER: the last request"), role);
+    assert.match(prompt, /some conversation content omitted/);
+    assert.ok(prompt.length < 450_000, `${prompt.length}`);
+  }
+});
+
+test("a rollout larger than the memory at hand still gets its card, for what nothing reads is not kept", () => {
+  const w = world();
+  const big = "z".repeat(1 << 19);
+  const picture = item({ type: "message", role: "user", content: [{ type: "input_image", image_url: big }] });
+  const heavy = [
+    line("compacted", { message: "", replacement_history: [big] }),
+    item({ type: "reasoning", encrypted_content: big }),
+    line("event_msg", { type: "exec_command_end", aggregated_output: big }),
+    line("event_msg", { type: "user_message", message: "", images: [big] }),
+    message("user", "look"),
+    output(big),
+  ];
+  writeFileSync(w.transcript, fixture(w.dir).join("\n") + "\n");
+  for (let n = 0; n < 20; n++) appendFileSync(w.transcript, heavy.join("\n") + "\n");
+  appendFileSync(w.transcript, `${picture}\n`.repeat(100));
+  // Of a long output only what is shown of it may stay: not a slice that holds on to all of it.
+  for (let n = 0; n < 20; n++) appendFileSync(w.transcript, `${output("v".repeat(30_000))}\n`.repeat(100));
+  appendFileSync(w.transcript, typed("the last request").join("\n") + "\n");
+  const { out, stderr } = w.call("pre-compact", { trigger: "auto" }, { NODE_OPTIONS: "--max-old-space-size=48" });
+  assert.match(out.systemMessage, /^segue: handoff card /, stderr);
+  assert.ok(w.cards()[0].includes("the last request"));
+});
+
 // ---- the processes and the files ----
 
 const isGone = pid => { try { process.kill(pid, 0); return false; } catch (err) { return err.code === "ESRCH"; } };
@@ -1079,6 +1208,19 @@ test("the card and the text after the compaction name the sections that the card
     ["both after a line that only begins with backticks", `${GOAL}\`\`\`make\`\`\` is the target\n## Plan\na\n## Next steps\nb\n${PADDING}`, true, true],
     ["both, the whole card indented", `${GOAL}## Plan\na\n## Next steps\nb\n${PADDING}`.replace(/^/gm, "    "), true, true],
     ["both, the whole card between fences", `\`\`\`markdown\n${GOAL}## Plan\na\n## Next steps\nb\n${PADDING}\`\`\``, true, true],
+    ["both quoted in a block that a list item holds on lines of its own", `${GOAL}${PADDING}- Old draft.\n\n    ~~~markdown\n  ## Plan\n  ## Next steps\n    ~~~\n`, false, false],
+    ["both quoted in the block of a list item that goes on behind a tab", `${GOAL}${PADDING}- ~~~markdown\n\told draft\n  ## Plan\n  ## Next steps\n  ~~~\n`, false, false],
+    ["next steps after a block that its list item closes further in", `${GOAL}- Old draft.\n\n  ~~~markdown\n  ## Plan\n    ~~~\n\n## Next steps\nb\n${PADDING}`, true, false],
+    ["both only as headings inside a list item", `${GOAL}${PADDING}- Earlier:\n\n  ## Plan\n  ## Next steps\n`, false, false],
+    ["both in a list item that a line without indent still goes on", `${GOAL}${PADDING}- Earlier, as it was\nwritten then:\n  ## Plan\n  ## Next steps\n`, false, false],
+    ["both in a list that follows a quote", `${GOAL}${PADDING}\n> As it was:\n2. stages\n   ## Plan\n   ## Next steps\n`, false, false],
+    ["both indented under a number that only goes on a paragraph", `${GOAL}${PADDING}\nReleased in\n2. stages\n   ## Plan\n   ## Next steps\n`, true, true],
+    ["both in a list that follows an underlined heading", `${GOAL}${PADDING}\nStages\n===\n2. later\n   ## Plan\n   ## Next steps\n`, false, false],
+    ["both in a list that follows a link definition", `${GOAL}${PADDING}\n[log]: /tmp/o\n2) later\n   ## Plan\n   ## Next steps\n`, false, false],
+    ["both indented under a list item that began empty and met a blank line", `${GOAL}${PADDING}\n-\n\n  ## Plan\n  ## Next steps\n`, true, true],
+    ["both indented under a rule of stars", `${GOAL}${PADDING}\n* * *\n  ## Plan\n  ## Next steps\n`, true, true],
+    ["both in a list that begins with two behind indented code", `${GOAL}${PADDING}\nAs it was:\n\n    an old draft\n2) later\n   ## Plan\n   ## Next steps\n`, false, false],
+    ["both indented as code in a card whose first line is indented a little", `  ${GOAL}${PADDING}\nAs code:\n\n    ## Plan\n    ## Next steps\n`, false, false],
   ]) {
     const w = world();
     shim(w.dir, { reply: `<summary>${SUMMARY}</summary>\n<handoff>${sections}</handoff>` });
@@ -1099,6 +1241,19 @@ test("a block that the model leaves open is closed before what segue writes afte
   assert.match(w.cards()[0], /\nPublish now\.\n~~~\n\n## /);
 });
 
+test("a block that a list item leaves open, or a card indented as a whole, gets no fence that would open one", () => {
+  for (const card of [
+    `${GOAL}${PADDING}- \`\`\`\n  npm run check`,
+    `${GOAL}${PADDING}- the check failed with:\n  \`\`\`\n  error TS2345`,
+    `${GOAL}${PADDING}~~~\nnpm run check`.replace(/^/gm, "    "),
+  ]) {
+    const w = world();
+    shim(w.dir, { reply: `<summary>${SUMMARY}</summary>\n<handoff>${card}</handoff>` });
+    w.call("pre-compact", { trigger: "auto" });
+    assert.ok(w.cards()[0].includes(`\n\n${card}\n\n## `), w.cards()[0]);
+  }
+});
+
 test("a card that the model put between fences is written without them", () => {
   const card = `${GOAL}## Plan\n- ⬜ audit\n${PADDING.trimEnd()}`;
   for (const reply of [
@@ -1110,6 +1265,26 @@ test("a card that the model put between fences is written without them", () => {
     w.call("pre-compact", { trigger: "auto" });
     assert.ok(w.cards()[0].includes(`\n\n${card}\n\n## `), w.cards()[0]);
   }
+});
+
+test("a reply with a long run of blanks behind a fence is taken apart in time in proportion to it", () => {
+  assertLinear(size => {
+    const w = world();
+    shim(w.dir, { reply: `<summary>${SUMMARY}</summary>\n<handoff>${GOAL}${PADDING}\`\`\`${" ".repeat(size)}x\n</handoff>` });
+    const start = Date.now();
+    w.call("pre-compact", { trigger: "auto" });
+    return Date.now() - start;
+  }, 10_000);
+});
+
+test("a card with a long line of list marks and many blank lines is read in time in proportion to it", () => {
+  assertLinear(size => {
+    const w = world();
+    shim(w.dir, { reply: `<summary>${SUMMARY}</summary>\n<handoff>${GOAL}${PADDING}${"- ".repeat(size)}x${"\n".repeat(size)}y\n</handoff>` });
+    const start = Date.now();
+    w.call("pre-compact", { trigger: "auto" });
+    return Date.now() - start;
+  }, 10_000);
 });
 
 test("a card that is indented as a whole is found behind a quoted one that is indented further", () => {
@@ -1618,7 +1793,7 @@ test("with an unwritable data folder and no room for a card either, the card of 
   const first = pointed(w);
   sealed(t, join(w.session, "records"), 0o500, () => sealed(t, w.env.SEGUE_HANDOFF_DIR, 0o500, () => {
     w.write([...fixture(w.dir), ...typed(LIMIT)]);
-    assert.deepEqual(w.call("pre-compact", { trigger: "auto" }).out, {});
+    assert.match(w.call("pre-compact", { trigger: "auto" }).out.systemMessage, /^segue: no handoff card \(EACCES/);
     assert.equal(w.names().length, 1);
     assertMayBeEarlier(w, first);
   }));
@@ -1810,6 +1985,65 @@ function assertNamedWithDoubt(w, card, why) {
 }
 
 const LONG = "a long request that says much more than the next one. ".repeat(4).trim();
+
+// A compaction that gets no card: its rollout is a folder.
+function compactWithout(w, env) {
+  const folder = join(w.dir, "not-a-rollout");
+  mkdirSync(folder, { recursive: true });
+  w.call("pre-compact", { trigger: "auto", transcript_path: folder }, env);
+}
+
+test("of a compaction with a card and one without, begun in the same millisecond, neither is called the last", () => {
+  for (const isCardFirst of [true, false]) {
+    const w = world();
+    const env = sameMoment(w);
+    if (!isCardFirst) compactWithout(w, env);
+    const card = compactSaying(w, LONG, env);
+    if (isCardFirst) compactWithout(w, env);
+    assertNamedWithDoubt(w, card, `${isCardFirst}`);
+    assert.ok(said(w, "resume").startsWith(`A handoff card of this session is at ${card}. `));
+  }
+});
+
+test("a compaction without a card is said to be the last only when it is known to be", () => {
+  const NO_CARD = /^The last compaction got no handoff card\. /;
+  // Two without one in the same millisecond, both after the card: whichever was the last, it got none.
+  const w = world();
+  compactSaying(w, "first request");
+  const later = sameMoment(w);
+  compactWithout(w, later);
+  compactWithout(w, later);
+  assert.match(said(w), NO_CARD);
+  // Of two in one millisecond after an earlier card, one with a card: the other may have come before it.
+  for (const isCardFirst of [true, false]) {
+    const tied = world();
+    const earlier = join(tied.dir, "earlier.mjs");
+    writeFileSync(earlier, "Date.now = () => 1_700_000_000_000;\n");
+    compactSaying(tied, "first request", { NODE_OPTIONS: `--import=${pathToFileURL(earlier)}` });
+    const env = sameMoment(tied);
+    if (!isCardFirst) compactWithout(tied, env);
+    const card = compactSaying(tied, LONG, env);
+    if (isCardFirst) compactWithout(tied, env);
+    assertNamedWithDoubt(tied, card, `${isCardFirst}`);
+  }
+});
+test("a card that ranks above a later one does not hide that the compaction after both got none", () => {
+  const w = world({ lines: [META, at(9, legacyEvent("the first task"))] });
+  w.call("pre-compact", { trigger: "auto" });
+  const first = pointed(w);
+  w.write([META, at(1, legacyEvent("an earlier turn"))]);
+  w.call("pre-compact", { trigger: "auto" });
+  assert.match(said(w), MAY_BE_EARLIER);
+  compactWithout(w);
+  assert.match(said(w), /^The last compaction got no handoff card\. /);
+  assert.ok(said(w).includes(` ${first}: `), said(w));
+  // The last two began together, and one of them has a card: the other may have come before it.
+  const env = sameMoment(w);
+  compactWithout(w, env);
+  w.write([META, at(2, legacyEvent("another earlier turn"))]);
+  w.call("pre-compact", { trigger: "auto" }, env);
+  assert.match(said(w), MAY_BE_EARLIER);
+});
 
 test("of two cards begun in the same millisecond neither is called the last compaction's", () => {
   // Of the second compaction: every record written, none, or only the one that says it began.

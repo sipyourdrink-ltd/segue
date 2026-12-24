@@ -6,10 +6,11 @@
 // at the card; on resume it names the card again. Subagents are tracked only so that the card can list the ones
 // running at compaction. Codex's own summary is not replaced: a hook cannot.
 //
-// Fail-open: any error prints {} and exits 0, with one line on stderr.
+// Fail-open: any error exits 0, with one line on stderr. It prints {}, or before a compaction that there is no card.
 
 import {
-  existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync,
+  closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync,
+  rmSync, writeFileSync,
 } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -38,6 +39,10 @@ const CENSUS_COMMAND_MS = 20_000;
 const GRACE_MS = 2000;
 // What is kept of a command's output while it runs.
 const OUTPUT_CHARS = 1_000_000;
+// A rollout is read this much at a time: a long one does not fit in one string.
+const PART_BYTES = 8 << 20;
+// A tool's output above this is kept only as it is shown. The answer that names a spawned agent is far below it.
+const OUTPUT_KEPT_CHARS = 20_000;
 // A rollout whose last row is still being written is read again after these waits.
 const TORN_WAITS_MS = [10, 30, 60];
 const SPAWN_TOOLS = new Set(["spawn_agent", "Agent"]);
@@ -177,34 +182,113 @@ function settings(env) {
   };
 }
 
+// A file's bytes, a part at a time, as far as `upTo`.
+function* partsOfFile(path, upTo = Infinity) {
+  const file = openSync(path, "r");
+  try {
+    for (let left = upTo; left > 0;) {
+      const part = Buffer.allocUnsafe(Math.min(PART_BYTES, left));
+      const size = readSync(file, part, 0, part.length, null);
+      if (!size) return;
+      left -= size;
+      yield part.subarray(0, size);
+    }
+  } finally {
+    closeSync(file);
+  }
+}
+
+// The rows of a text that comes in parts, and whether a line feed ended each. A character of several bytes can be cut by
+// the border of two parts, so a row is made into text only when all of it is there.
+function* rowsIn(parts) {
+  let held = [];
+  const row = isEnded => ({ data: held.length === 1 ? held[0] : Buffer.concat(held), isEnded });
+  for (const part of parts) {
+    let from = 0;
+    for (let at = part.indexOf(10); at >= 0; at = part.indexOf(10, from)) {
+      held.push(part.subarray(from, at));
+      yield row(true);
+      held = [];
+      from = at + 1;
+    }
+    if (from < part.length) held.push(part.subarray(from));
+  }
+  if (held.length) yield row(false);
+}
+
+// A string of its own: a slice would keep all of the string that it was cut from.
+const copy = s => Buffer.from(s, "utf16le").toString("utf16le");
+
+const TYPED_ITEMS = new Set(["UserMessage", "SubAgentActivity"]);
+const isOutput = type => type === "function_call_output" || type === "custom_tool_call_output";
+const withoutPictures = list => (Array.isArray(list) ? list.map(c => (c?.type === "input_image" ? { type: c.type } : c)) : list);
+
+// A row as far as anything here reads it. Most of a long rollout is what nothing does: reasoning, the histories that
+// compactions replaced, the events of commands, pictures.
+function needed(l) {
+  const p = l.payload;
+  const { type, turn_id, turn_attribution } = p;
+  const rest = { ...l, payload: { type, turn_id, turn_attribution } };
+  if (l.type === "session_meta") return l;
+  if (l.type === "event_msg") {
+    if (type === "user_message") return { ...rest, payload: { ...rest.payload, message: p.message } };
+    const isRead = type === "task_started" || type === "thread_rolled_back" || (type === "item_completed" && TYPED_ITEMS.has(p.item?.type));
+    return isRead ? l : rest;
+  }
+  if (l.type !== "response_item" || type === "reasoning") return rest;
+  const payload = { ...p, content: withoutPictures(p.content), output: withoutPictures(p.output) };
+  if (isOutput(type)) {
+    const output = textOf(payload.output);
+    if (output.length > OUTPUT_KEPT_CHARS) Object.assign(payload, { output: "", clipped: copy(clipMiddle(output, TOOL_TEXT_CHARS)) });
+  }
+  return { ...l, payload };
+}
+
 // The rollout: one JSON object per line. A row counts once it parses; the last one may lack its line end, as a whole
 // object does that is not still being written. `bytes` is the size of those that count, and `isTorn` says that the last
-// row is not one of them.
-function rowsOf(text) {
-  const rows = text.split("\n");
-  let isTorn = !rows.at(-1).trim().startsWith("{") && rows.pop().trim() !== "";
-  const hasTail = isTorn;
+// row is not one of them. A row that no string can hold is left out, which `isLong` says. `size` is all that was read,
+// and `isSound` that no row of it failed.
+function rowsOf(parts) {
   const lines = [];
   let bytes = 0;
-  for (const row of rows) {
+  let size = 0;
+  let isTorn = false;
+  let isLong = false;
+  let isSound = true;
+  for (const { data, isEnded } of rowsIn(parts)) {
+    size += data.length + (isEnded ? 1 : 0);
+    let row;
+    try {
+      row = data.toString("utf8");
+    } catch (_) {
+      bytes += data.length + 1;
+      isLong = true;
+      isSound = isTorn = false;
+      continue;
+    }
     if (!row.trim()) continue;
     try {
+      // A last line that does not begin an object is not tried: a number cut short would parse.
+      if (!isEnded && !row.trim().startsWith("{")) throw new Error("torn");
       const l = JSON.parse(row);
-      bytes += Buffer.byteLength(row) + 1;
-      if (l && l.payload) lines.push(l);
-      isTorn = hasTail;
-    } catch (_) { isTorn = true; }
+      bytes += data.length + 1;
+      if (l && l.payload) lines.push(needed(l));
+      isTorn = false;
+    } catch (_) {
+      isTorn = true;
+      isSound = false;
+    }
   }
-  return { lines, bytes, isTorn };
+  return { lines, bytes, size, isTorn, isLong, isSound };
 }
 
 // A row that is in flight gets a short while to arrive.
 async function ownRows(path) {
-  let rows = rowsOf(readFileSync(path, "utf8"));
+  let rows = rowsOf(partsOfFile(path));
   for (const ms of TORN_WAITS_MS) {
     if (!rows.isTorn) break;
     await new Promise(resolve => setTimeout(resolve, ms));
-    rows = rowsOf(readFileSync(path, "utf8"));
+    rows = rowsOf(partsOfFile(path));
   }
   return rows;
 }
@@ -220,18 +304,16 @@ async function rollout(path) {
   const meta = metaOf(own.lines);
   const earlier = inherited(path, meta, new Set());
   const at = own.lines.reduce((latest, l) => (typeof l.timestamp === "string" && l.timestamp > latest ? l.timestamp : latest), "");
-  return { ...earlier, meta, at, isTorn: own.isTorn, bytes: earlier.bytes + own.bytes, lines: [...earlier.lines, ...own.lines] };
+  const bytes = earlier.bytes + own.bytes;
+  return { ...earlier, meta, at, isTorn: own.isTorn, isLong: own.isLong, bytes, lines: [...earlier.lines, ...own.lines] };
 }
-
-const parses = line => { try { JSON.parse(line); return true; } catch (_) { return false; } };
 
 // The boundary is right behind the last record that is inherited: that many bytes, every row of them whole, and where the
 // rows say their ordinal, the last one the one before the first that is left out.
-function isAllThere(data, own, base) {
-  const last = own.at(-1)?.ordinal;
+function isAllThere(own, base) {
+  const last = own.lines.at(-1)?.ordinal;
   const isNext = typeof last !== "number" || last + 1 === Number(base.end_ordinal_exclusive);
-  return data.length === Number(base.end_byte_offset) && isNext &&
-    data.toString("utf8").split("\n").every(line => !line.trim() || parses(line));
+  return own.size === Number(base.end_byte_offset) && isNext && own.isSound;
 }
 
 // A fork, and a session taken back to an earlier turn, get a rollout of their own that begins where another one stood at
@@ -242,12 +324,11 @@ function inherited(path, meta, seen) {
   const id = String(base.thread_id);
   const from = seen.has(id) ? "" : rolloutFile(path, id);
   seen.add(id);
-  let data;
-  try { data = from ? decoded(from).subarray(0, Number(base.end_byte_offset)) : undefined; } catch (_) { /* named as missing */ }
-  if (!data?.length) return { lines: [], bytes: 0, missing: id, holds: [] };
-  const own = rowsOf(data.toString("utf8"));
+  let own;
+  try { own = from ? rowsOf(partsUpTo(from, Number(base.end_byte_offset) || 0)) : undefined; } catch (_) { /* named as missing */ }
+  if (!own?.size) return { lines: [], bytes: 0, missing: id, holds: [] };
   const earlier = inherited(from, metaOf(own.lines), seen);
-  const isWhole = isAllThere(data, own.lines, base);
+  const isWhole = isAllThere(own, base);
   return {
     lines: [...earlier.lines, ...own.lines],
     bytes: earlier.bytes + own.bytes,
@@ -257,9 +338,10 @@ function inherited(path, meta, seen) {
   };
 }
 
-function decoded(path) {
-  const data = readFileSync(path);
-  return path.endsWith(".zst") ? zlib.zstdDecompressSync(data) : data;
+// A compressed file is opened whole: its bytes are no string, so they may be long.
+function partsUpTo(path, upTo) {
+  if (!path.endsWith(".zst")) return partsOfFile(path, upTo);
+  return [zlib.zstdDecompressSync(readFileSync(path)).subarray(0, Math.max(0, upTo))];
 }
 
 // A rollout by its id: the last id in its name, which Codex gives to a session once and to every way back again.
@@ -607,8 +689,8 @@ function read({ units, triggers }) {
       const input = textOf(p.type === "function_call" ? p.arguments : p.input);
       add("ASSISTANT", `[tool ${name} ${inert(clipMiddle(input, TOOL_INPUT_CHARS))}]`);
     } else if (p.type === "function_call_output" || p.type === "custom_tool_call_output") {
-      const output = textOf(p.output);
-      if (output) add("TOOL", `[result] ${quoted(output)}`);
+      const output = p.clipped ? inert(p.clipped) : quoted(textOf(p.output));
+      if (output) add("TOOL", `[result] ${output}`);
     } else if (p.type === "agent_message") {
       const body = textOf(p.content);
       if (body) add("HOST", `agent message ${p.author || "?"} → ${p.recipient || "?"}: ${quoted(body)}`);
@@ -619,19 +701,27 @@ function read({ units, triggers }) {
 
 // Within the model's window: all of the user's messages, then complete early and recent entries, in order.
 function trim(entries) {
-  const text = entries.map(e => e.text).join("\n\n");
-  if (text.length <= MAX_CHARS) return text;
+  const joined = list => list.map(e => e.text).join("\n\n");
+  const length = list => list.reduce((n, e) => n + e.text.length + 2, -2);
+  if (length(entries) <= MAX_CHARS) return joined(entries);
 
   const marker = "[… some conversation content omitted …]";
   const omitted = "\n\n" + marker + "\n\n";
   const users = entries.filter(e => e.isKept);
-  const userText = users.map(e => e.text).join("\n\n");
   const prefix = marker + "\n\n";
   let remaining = MAX_CHARS - prefix.length - users.reduce((n, e) => n + e.text.length + 2, 0);
 
   if (!users.length || remaining < 0) {
-    const bounded = users.length ? userText : text;
-    return startOf(bounded, HEAD_CHARS) + omitted + endOf(bounded, MAX_CHARS - HEAD_CHARS - omitted.length);
+    // Only as many entries from either end as are asked for: all of them may not fit in one string.
+    const enough = (list, n) => {
+      let count = 0;
+      for (let size = -2; count < list.length && size < n; count++) size += list[count].text.length + 2;
+      return count;
+    };
+    const bounded = users.length ? users : entries;
+    const tail = MAX_CHARS - HEAD_CHARS - omitted.length;
+    return startOf(joined(bounded.slice(0, enough(bounded, HEAD_CHARS))), HEAD_CHARS) + omitted +
+      endOf(joined(bounded.slice(bounded.length - enough([...bounded].reverse(), tail))), tail);
   }
   const headBudget = Math.min(HEAD_CHARS, remaining);
   let headUsed = 0;
@@ -862,41 +952,106 @@ function sectionsIn(card) {
 }
 const hasSection = (card, heading) => sectionsIn(card).includes(heading);
 
-// A text as far as it says things itself, for all that asks for a heading. A code block is quoted, by the rules of
-// CommonMark: between fences, one that nothing closes running to the end, or indented by four. Its lines are blanked, so
-// that every place stays where it was. A card that is indented as a whole has that for its margin. `open` is the fence that
-// was not closed, and `at` the line that opened it.
-const FENCE = /^ {0,3}((?:(?:[-*+]|\d{1,9}[.)]) +)?)(`{3,}(?=[^`]*$)|~{3,})/;
-function scan(text) {
+// A text as far as it says things itself, for all that asks for a heading. A card's sections are the headings that a reader
+// of the rendered card sees outside every list, quote and code block, so this reads as much of CommonMark as decides that:
+// which list items and block quotes a line goes on with, and in them fences and indented code. A fence ends with its
+// container. Every other line is blanked, but for running text, so that every place stays where it was. A card that is
+// indented far enough to be code as a whole has that for its margin, unless the text is read `asWritten`. `open` is a fence
+// outside every container that nothing closed, and `at` the line that opened it.
+const FENCE = /^(`{3,}(?=[^`]*$)|~{3,})/;
+const ITEM = /^([-*+]|\d{1,9}[.)])( +|$)/;
+const RULE = /^([-*_])(?: *\1){2,} *$/;
+const CODE = /^(?: {4}| {0,3}\t)/;
+// No card nests this far, and every line pays for each level.
+const DEEPEST = 16;
+const columns = line => line.split("\t").reduce((out, part) => out + " ".repeat(4 - (out.length % 4)) + part);
+function scan(text, asWritten = false) {
+  // The containers that are open, outermost first: 0 is a block quote, a number the columns that an item's text stands in.
+  const inside = [];
+  // The innermost is an item with nothing in it yet: a blank line ends it.
+  let isBare = false;
+  let isRunning = false;
+  // Running text that begins as a link definition: parsers differ on what may break into it, so anything does.
+  let isLink = false;
   let open = "";
   let at = 0;
-  // A fence on the line of a list mark ends with the item, where a line stands further left than the item's text.
-  let inset = 0;
   let margin;
   const blank = line => line.replace(/[^\r]/g, " ");
   const own = text.split("\n").map((line, i) => {
     const whole = line.replace(/\r$/, "");
     if (!open) margin ??= whole.match(/^([ \t]*)(?:<handoff>[ \t]*)?## Goal and repo\b/)?.[1];
-    const said = margin && whole.startsWith(margin) ? whole.slice(margin.length) : whole;
-    if (open && inset && said.trim() && said.search(/[^ ]/) < inset) open = "";
-    if (open) {
-      if (new RegExp(`^ {0,3}${open[0]}{${open.length},}[ \\t]*$`).test(said.slice(inset))) open = "";
+    const said = !asWritten && margin && CODE.test(margin) && whole.startsWith(margin) ? whole.slice(margin.length) : whole;
+    let rest = columns(said);
+    let depth = 0;
+    for (; depth < inside.length; depth++) {
+      const width = inside[depth];
+      const indent = rest.search(/[^ ]/);
+      if (!width) {
+        if (indent < 0 || indent > 3 || rest[indent] !== ">") break;
+        rest = rest.slice(indent + 1).replace(/^ /, "");
+      } else if (indent >= width) rest = rest.slice(width);
+      else if (indent >= 0 || (isBare && depth === inside.length - 1)) break;
+    }
+    const isAll = depth === inside.length;
+    if (open && isAll) {
+      const end = rest.match(/^ {0,3}(`{3,}|~{3,}) *$/)?.[1];
+      if (end && end[0] === open[0] && end.length >= open.length) open = "";
       return blank(line);
     }
-    const fence = said.match(FENCE);
-    if (fence) {
-      open = fence[2];
-      at = i;
-      inset = fence[1] ? fence[0].length - open.length : 0;
-      return blank(line);
+    open = "";
+    let isNew = false;
+    let kind = "blank";
+    for (let indent = rest.search(/[^ ]/); indent >= 0; indent = rest.search(/[^ ]/)) {
+      const first = rest.slice(indent);
+      const isInIt = isRunning && isAll && !isNew && !isLink;
+      kind = "text";
+      if (indent > 3) {
+        if (!isRunning || isNew) kind = "other";
+        break;
+      }
+      const fence = first.match(FENCE)?.[1];
+      const item = first.match(ITEM);
+      if (fence) {
+        open = fence;
+        at = i;
+        kind = "other";
+      } else if (/^#{1,6}( |$)/.test(first)) kind = "heading";
+      else if (RULE.test(first) || (isInIt && /^(?:=+|-+) *$/.test(first))) kind = "other";
+      else if ((isNew ? inside.length : depth) < DEEPEST) {
+        // An item breaks into running text only with something in it, and a numbered one only as number one.
+        const isItem = item && !(isInIt && (!first.slice(item[0].length) || /^(?!1\D)\d/.test(first)));
+        if (first[0] === ">" || isItem) {
+          if (!isNew) inside.length = depth;
+          isNew = true;
+          if (first[0] === ">") {
+            inside.push(0);
+            isBare = false;
+            rest = first.slice(1).replace(/^ /, "");
+          } else {
+            const [mark, sign, gap] = item;
+            const used = gap.length > 4 || mark.length === first.length ? 1 : gap.length;
+            inside.push(indent + sign.length + used);
+            isBare = mark.length === first.length;
+            rest = first.slice(sign.length + used);
+          }
+          kind = "blank";
+          continue;
+        }
+      }
+      break;
     }
-    return /^(?: {4}| {0,3}\t)/.test(said) ? blank(line) : line;
+    // Running text goes on in its containers also where a line has lost their marks.
+    if (!isNew && !(isRunning && kind === "text")) inside.length = depth;
+    if (kind !== "blank") isBare = false;
+    if (kind === "text" && (!isRunning || isNew)) isLink = /^ *\[[^\]]*\]:/.test(rest);
+    isRunning = kind === "text";
+    return (kind === "heading" && !inside.length) || (kind === "text" && !CODE.test(said)) ? line : blank(line);
   }).join("\n");
-  return { own, open, at };
+  return { own, open: inside.length ? "" : open, at };
 }
 
 // A small model also puts the whole card between fences. The one right before the card's first heading quotes nothing.
-const WRAPPER = /^[ \t]*(?:`{3,}|~{3,})[ \t]*[\w-]*[ \t]*\r?\n(?=\s*(?:<handoff>\s*)?## Goal and repo\b)/m;
+const WRAPPER = /^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:[\w-]+[ \t]*)?\r?\n(?=\s*(?:<handoff>\s*)?## Goal and repo\b)/m;
 function unfenced(reply) {
   const goal = reply.search(/^[ \t]*(?:<handoff>[ \t]*)?## Goal and repo\b/m);
   return reply.replace(WRAPPER, (line, at) => (at < goal ? "" : line));
@@ -905,12 +1060,14 @@ function unfenced(reply) {
 // Without the blank lines around it: the indent of the first line says how the others are to be read.
 const trimmed = text => text.replace(/^(?:[ \t\r]*\n)+/, "").trimEnd();
 
-// A block that a card leaves open would take in all that segue writes after it. A fence on the last line opens none: it is
-// the end of one around the card.
+// A block that a card leaves open would take in all that segue writes after it. One in a list or a quote ends with that, at
+// the next heading; one outside is read as the file has it, margin and all. A fence on the last line opens none: it is the end
+// of one around the card.
 function closedUp(card) {
-  const { open, at } = scan(card);
-  if (!open) return card;
-  return at === card.split("\n").length - 1 ? card.slice(0, Math.max(0, card.lastIndexOf("\n"))).trimEnd() : `${card}\n${open}`;
+  const last = scan(card);
+  const kept = last.open && last.at === card.split("\n").length - 1 ? card.slice(0, Math.max(0, card.lastIndexOf("\n"))).trimEnd() : card;
+  const { open } = scan(kept, true);
+  return open ? `${kept}\n${open}` : kept;
 }
 
 function handoffBlock(reply) {
@@ -1028,6 +1185,10 @@ const best = records => records.reduce((top, r) => (!top || compare(r, top) > 0 
 
 // Whether the compaction of `a` began after that of `b`, also where the clock has gone back in between.
 const isAfter = (a, b) => ((a.setBacks || 0) - (b.setBacks || 0) || a.read - b.read) > 0;
+
+// Whether it is known that `a` came after `b`. Of two that began in the same millisecond it is not, but an earlier version
+// left its "missed" for a compaction after the one of its card.
+const cameAfter = (a, b) => isAfter(a, b) || Boolean(a.isLegacy && b.isLegacy && a.name === "missed");
 
 // Per-session state on disk: the subagents still running, and one record for each compaction. Only the compaction's own
 // process writes its record, and the reader picks: a writer that looked first could be overtaken before it wrote.
@@ -1158,17 +1319,16 @@ function state(s, sessionId) {
       return cards.filter(r => r.isBare && (!top || isAfter(r, top)))
         .reduce((last, r) => (!last || isAfter(r, last) ? r : last), null) || top;
     },
-    // "" when the named card is the last compaction's; "missed" when a later one got none; "unmatched" when a compaction
-    // came that may have been this session's or not.
+    // "" when the named card is the last compaction's; "missed" when it is known that a later one got none; "unmatched"
+    // when the card may be the last one's or not.
     missed(list, card) {
-      // Any that is not known to have come before it: two can begin in the same millisecond, and the two files of an
-      // earlier version do not say which came first.
+      // Any that is not known to have come before it.
       const later = list.filter(r => r.name !== card.name && !isAfter(card, r));
       if (!later.length) return "";
-      // The last of them that was this session's says whether it got a card.
+      // Those of them that were this session's and may each be the last: all of those have to lack a card and to be later.
       const ours = later.filter(r => !r.isUnknown || card.isUnknown);
-      const last = ours.reduce((top, r) => (!top || isAfter(r, top) ? r : top), null);
-      return last && !last.path ? "missed" : "unmatched";
+      const last = ours.filter(r => !ours.some(o => isAfter(o, r)));
+      return last.length && last.every(r => !r.path && cameAfter(r, card)) ? "missed" : "unmatched";
     },
     // The earlier card that a record names, while it is there.
     earlierCard: r => (isCard(r.earlier?.path) ? r.earlier.path : ""),
@@ -1269,6 +1429,7 @@ async function preCompact(s, e, st) {
       : "segue (the model wrote no card) from the transcript"}: a hypothesis, not the truth\n` +
     (e.transcript_path ? `- transcript: ${e.transcript_path}\n` : "") +
     (found.isTorn ? "- ⚠️ the last line of the transcript was not whole: it was not read\n" : "") +
+    (found.isLong ? "- ⚠️ a line of the transcript was too long to be read: it is not here\n" : "") +
     `${compactionLine(record)}\n` +
     `- resume: read this card → ${own.length ? 'read "User log" → check both' : "check it"} against the repository's actual state → ` +
     `carry on ${hasSection(handoff, "Next steps") ? 'from "Next steps"' : own.length ? "from the open requests" : "with the work it describes"}\n\n` +
@@ -1378,6 +1539,7 @@ try {
   }
 } catch (err) {
   process.stderr.write(`segue: ${oneLine(err)}\n`);
-  out = {};
+  // Whatever stopped a compaction's own run left it without a card, which the user has to learn.
+  out = process.argv[2] === "pre-compact" ? { systemMessage: `segue: no handoff card (${clip(redact(oneLine(err)), 200)})` } : {};
 }
 process.stdout.write(JSON.stringify(out));
