@@ -1376,7 +1376,7 @@ class Runner(Client):
         (runs / "full-1/record.json").write_text("{}")
         whole = state(runs)
         # A killed process gets to remove nothing.
-        with another_file_system(lane.dir), cut("rename", runs, lane.dir / "runs", broken_disk), mock.patch.object(shutil, "rmtree"), \
+        with another_file_system(lane.dir), cut("rename", runs, lane.dir / "runs", broken_disk), mock.patch.object(runner, "unstage"), \
                 self.assertRaises(OSError):
             runner.move(runs, lane.dir / "runs")
         self.assertTrue(list(lane.dir.rglob("record.json")))
@@ -1425,6 +1425,39 @@ class Runner(Client):
         self.assertEqual(turn(init)["end"], "broken")
         self.assertIsNone(turn(init)["cost"])
         self.assertIsNone(turn(init, {"type": "result", "subtype": "success"})["cost"])
+
+
+class StagedCopies(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.lane = runner.Lane(types.SimpleNamespace(out=self.root / "out", store=self.root / "store"), 11)
+        self.lane.ws.mkdir(parents=True)
+
+    def test_a_folder_of_somebody_else_with_such_a_name_stays(self):
+        mine = self.lane.dir / ".part-results/comparison.csv"
+        mine.parent.mkdir()
+        mine.write_text("kept")
+        self.lane.hide()
+        self.lane.restore()
+        self.assertEqual(mine.read_text(), "kept")
+
+    def test_a_copy_left_by_a_killed_run_goes_also_where_it_is_read_only(self):
+        part = self.lane.dir / ".part-abc"
+        (part / "runs/data").mkdir(parents=True)
+        (part / runner.STAGED).touch()
+        (part / "runs/data/flags.txt").write_text("x")
+        (part / "runs/data").chmod(0o555)
+        self.lane.hide()
+        self.assertFalse(part.exists())
+
+    def test_one_that_cannot_be_removed_ends_the_run(self):
+        part = self.lane.dir / ".part-abc"
+        (part / "runs").mkdir(parents=True)
+        (part / runner.STAGED).touch()
+        with mock.patch.object(shutil, "rmtree", side_effect=PermissionError("no")):
+            self.assertRaises(PermissionError, self.lane.hide)
+        self.assertTrue((part / runner.STAGED).exists())
 
 
 @contextlib.contextmanager

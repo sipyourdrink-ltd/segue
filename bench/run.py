@@ -120,6 +120,21 @@ def base_model(name):
     return re.sub(r"\[.*?\]$", "", name or "")
 
 
+STAGED = ".segue-bench-copy"  # the note in a folder that `move` made for a copy
+
+
+def unstage(part):
+    """Removes a folder that `move` made; the note goes last, so that one cut short is found again."""
+    for p in [part, *part.rglob("*")]:
+        if p.is_dir() and not p.is_symlink():
+            p.chmod(0o700)  # a copy has the modes of what was copied
+    for p in part.iterdir():
+        if p.name != STAGED:
+            shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink()
+    (part / STAGED).unlink(missing_ok=True)
+    part.rmdir()
+
+
 def move(src, dst):
     """Moves a file or folder into place; a folder that is there already takes the contents."""
     if src.is_dir() and dst.is_dir():
@@ -135,10 +150,14 @@ def move(src, dst):
             part = Path(tempfile.mkdtemp(prefix=".part-", dir=dst.parent))
             tree = src.is_dir() and not src.is_symlink()  # a link goes as a link, as a rename takes it
             try:
+                (part / STAGED).touch()
                 shutil.copytree(src, part / dst.name, symlinks=True) if tree else shutil.copy2(src, part / dst.name, follow_symlinks=False)
                 os.replace(part / dst.name, dst)
             finally:
-                shutil.rmtree(part, ignore_errors=True)  # nor stay beside it, where an arm could read it
+                try:
+                    unstage(part)  # nor stay beside it, where an arm could read it
+                except OSError as e:
+                    print(f"{part} could not be removed: {e}", file=sys.stderr)
             shutil.rmtree(src) if tree else src.unlink()
 
 
@@ -379,8 +398,10 @@ class Lane:
     def hide(self):
         """An arm has a shell: nothing finished may lie next to its workspace."""
         # A killed process leaves its half-made copy: what it was copied from is still whole.
+        # Another's folder of such a name stays. One that cannot be removed ends the run here: an arm could read it.
         for p in self.dir.glob(".part-*"):
-            shutil.rmtree(p, ignore_errors=True)
+            if (p / STAGED).is_file():
+                unstage(p)
         for name in ("setup.json", "setup", "base", "runs", "transcripts"):
             move(self.dir / name, self.kept / name)
 
