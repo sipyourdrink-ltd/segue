@@ -131,7 +131,9 @@ const TAKING_MS = 50;
 const CALL_TRIES = 100;
 const AGAIN_TRIES = 10;
 const NAMING_TRIES = 200;
-const NAMING_ASKS = 5;
+// Unlike a wait for an answer, the pauses count against the ten seconds that the engine gives a hook of its own: they leave
+// room for the rest of the compaction.
+const NAMING_ASKS = 3;
 const NAMING_PAUSE_MS = 2_000;
 const LEAVING_MS = 1_000;
 const CARD_TRIES = 600;
@@ -752,11 +754,12 @@ async function askedId($: Engine, at: Stay): Promise<string> {
 }
 // Until the stay has a name: from the question it was given with or a later one, from that of another call, or from its end.
 // Where the session can change without a word, the answer to a later question may be about another.
-async function naming($: Engine, at: Stay): Promise<string> {
+// `isBrief`: not beyond the last question, where the host has refused every one.
+async function naming($: Engine, at: Stay, isBrief = false): Promise<string> {
   for (let i = 0; isTold && i < NAMING_ASKS && !at.sid; i++) {
     await Promise.race([at.named, askedId($, at).catch(() => $.clock.sleep(NAMING_PAUSE_MS))]);
   }
-  return at.named;
+  return isBrief && isTold && !at.sid ? "" : at.named;
 }
 
 async function homeDir($: Engine): Promise<string> {
@@ -1443,7 +1446,7 @@ async function compacting($: Engine, messages: Messages, handoffDir: string): Pr
   const first = await sessionId($, at);
   if (first) return memoryOf(first, handoffDir, at);
   const rows = namesOf(messages);
-  const sid = isTold ? await inTime($, naming($, at), "", tries).catch(() => "") : await sessionId($, at);
+  const sid = isTold ? await inTime($, naming($, at, true), "", tries).catch(() => "") : await sessionId($, at);
   return sid && (isTold || await hasAny($, rows)) ? memoryOf(sid, handoffDir, at) : { ...memoryOf("", handoffDir, at), rows };
 }
 // Whether the running session's conversation has any of these messages. A host that does not tell has not changed the session
