@@ -467,6 +467,21 @@ export const withFile = (file: Log["files"][number], filed: readonly Entry[]): C
   return { ...log, files: [...log.files, file], own: log.own.map(e => (ids.has(e.id) ? { ...e, isFiled: true } : e)) };
 };
 
+/**
+ * The record with the files that it had `before`, for those of `open` that are in one of them: they are in no card and in no
+ * other file, and what the record has of them is cut.
+ */
+export const withOldFiles = (before: Log, open: readonly Entry[]): Change => log => {
+  const names = new Set(open.map(e => e.id));
+  const still = new Set(before.own.flatMap(e => (e.isFiled && names.has(e.id) ? [e.id] : [])));
+  if (!still.size) return log;
+  const paths = new Set(before.files.map(f => f.path));
+  return {
+    ...log, files: [...before.files, ...log.files.filter(f => !paths.has(f.path))],
+    own: log.own.map(e => (still.has(e.id) ? { ...e, isFiled: true } : e)),
+  };
+};
+
 /** A file of messages: them, and the record that they are from, by its round and the names of all its messages in order. */
 export type Filed = { round: number; order: readonly string[]; own: readonly Entry[] };
 

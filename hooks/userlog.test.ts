@@ -3,7 +3,7 @@ import type { Change, Entry, Filed, Joined, Log, Row } from "./userlog.ts";
 import {
   LOG_CHARS, LOG_PREFIX, OTHERS_KEPT, POINTER_PREFIX, STATE_CHARS, SUMMARY_PREFIX, authorOf, body, carry, caughtUp, clean, confirmed, dialogAnswers, dialogEntry, emptyLog,
   endOf, fitted, gather, goneTo, header, idOf, inOrder, noticesIn, numbered, numbersOf, otherOf, packed, parse, placeless, ranges, refilled, render, restored,
-  rowId, rowOf, since, split, startOf, undone, unfiled, withEntry, withFile, withNotices, withOthers, wordsOf,
+  rowId, rowOf, since, split, startOf, undone, unfiled, withEntry, withFile, withNotices, withOldFiles, withOthers, wordsOf,
 } from "./userlog.ts";
 
 type Use = { tool: string; tool_use_id?: string; text?: string; isError?: boolean };
@@ -1142,6 +1142,18 @@ test("of what the transcript lacks, the record lets go first of what a file has"
 // Every message of a log that is named "Note N" has the number N.
 const wrong = (text: string) => [...text.matchAll(/^\[(\d+)\][^\n]*\nNote (\d+)\./gm)].filter(m => m[1] !== m[2]).map(m => `[${m[1]}] is ${m[2]}`);
 const note = (n: number, more: Partial<Entry> = {}) => entry(`Note ${n}. ${"It is about the parser. ".repeat(6)}`, { id: `t${n}`, isUnsaved: true, ...more });
+
+test("the files that a record had stay with it for the messages that nothing else has whole", () => {
+  const file = (name: string) => ({ path: `/cards/${name}.jsonl`, sum: name });
+  const [one, two] = [entry("The first message.", { id: "t1" }), entry("The second message.", { id: "t2" })];
+  const before = { ...emptyLog(), files: [file("a"), file("b")], own: [{ ...one, isFiled: true as const }, two] };
+  const after = { ...emptyLog(), files: [file("b"), file("c")], own: [one, two] };
+  const kept = withOldFiles(before, [one, two])(after);
+  expect(kept.files.map(f => f.sum)).toEqual(["a", "b", "c"]);
+  expect(kept.own.map(e => Boolean(e.isFiled))).toEqual([true, false]);
+  // The second was in none of them, and of the first nothing is asked here.
+  expect(withOldFiles(before, [two])(after)).toBe(after);
+});
 
 test("a message keeps its number when the record lets go of others from between it and the newest, over and over", () => {
   // Every second one is in a file: those go first, from among the others.

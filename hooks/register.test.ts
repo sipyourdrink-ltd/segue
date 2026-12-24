@@ -2840,6 +2840,38 @@ check("a long message typed during a turn, for which there is no room and no fil
   expect(pointerOf(r)).toBe("");
 });
 
+for (const when of ["before a compaction", "while a compaction is put together"]) {
+  check(`a long message typed ${when} stays in its file when nothing more can be written, and is whole in the next card`, async ($, on) => {
+    const page = `Check this:\n${"one more line of the log\n".repeat(4000)}and find the cause.`;
+    let isFull = false;
+    let isTyped = false;
+    const type = async (): Promise<void> => {
+      if (isTyped) return;
+      isTyped = true;
+      await submit($, page, "composer", { turnId: "t1" });
+      isFull = true;
+    };
+    const seen = world(on, GOOD, { during: type, hooks: { "fs.write": async (_$: unknown, e: Loose) => {
+      if (isFull) return { deny: "no space left" };
+      seen.files[e.path] = e.text;
+      if (e.path.endsWith(".md")) seen.cards.push(e);
+      return { value: { isSet: true, version: 1 } };
+    } } });
+    const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+    if (when.startsWith("before")) await type();
+    const first = await compact($, talk);
+    const file = Object.keys(seen.files);
+    expect([file.length, file[0]?.endsWith(".jsonl")]).toEqual([1, true]);
+    expect([seen.log.files.map(f => f.path), seen.log.own.find(e => e.size === page.length)?.isFiled]).toEqual([file, true]);
+    isFull = false;
+    seen.sid += "-resumed";
+    const second = await compact($, [...first.messages, agent("Going on.")]);
+    expect(seen.cards[0].text).toContain(`\n${page}\n`);
+    expect(logOf(second)).toContain(`[2] (${page.length} chars, the middle is cut, whole in ${CARD_PATH} · id `);
+    expect([seen.log.files, seen.log.own.some(e => e.isFiled)]).toEqual([[], false]);
+  });
+}
+
 for (const [when, compactions, then] of [
   ["at the first prompt", 0, ""], ["at the first prompt and all through a compaction", 1, ""],
   ["through a compaction, after which the process ends", 1, "a new process"],

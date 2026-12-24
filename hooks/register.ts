@@ -17,7 +17,7 @@ import {
   LOG_PREFIX, POINTER_PREFIX, SUMMARY_PREFIX, answered, asRanges, authorOf, body, carry, caughtUp, confirmed, dialogAnswers, dialogEntry, emptyLog, endOf,
   endSaid, fitted, gather, goneTo, hashOf, header, idOf, inOrder, isAnsweredInDialog, isLog, isOurs, isShortReply, isSpent, listed, missing, noticesIn,
   numbered, numbersOf, otherIn, otherOf, packed, placeless, ranges, refilled, render as renderLog, restored, rowId, rowless, rowOf, says, since, sinceSaid,
-  spans, split, startOf, undone, unfiled, withEntry, withFile, withNotices, withOthers, wordsOf,
+  spans, split, startOf, undone, unfiled, withEntry, withFile, withNotices, withOldFiles, withOthers, wordsOf,
 } from "./userlog.ts";
 
 type Engine = EngineInterface;
@@ -1478,10 +1478,11 @@ function changeLog(
       try {
         let kept = packed(next);
         const open = unfiled(next, kept);
-        const put = open.length ? await fileAway($, memory, next, open) : undefined;
-        if (put) {
-          file = withFile(put, open);
-          next = file(next);
+        if (open.length) {
+          const put = await fileAway($, memory, next, open);
+          if (put) file = withFile(put, open);
+          // Where none could be written, a file that this change lets go is the only place that has them whole.
+          next = put ? file(next) : withOldFiles(before, open)(next);
           kept = packed(next);
         }
         // Two sessions can be at the same version.
