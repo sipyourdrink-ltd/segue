@@ -26,13 +26,16 @@ Versions before 0.13.0 are described on the [releases page](https://github.com/s
 
 ### Fixed
 
-- A reply is checked before it replaces the conversation. Where it has no summary and card, or does not show that it knows the conversation, as a refusal does not, the built-in summary runs; the README says how often the check errs. 0.12.1 took every untagged reply of 200 characters or more as the summary.
-- A call of Claude Code that never comes back no longer holds up a prompt or a compaction for good: segue goes on without it, after about five seconds for a prompt and about 30 for a compaction.
+- A reply is checked before it replaces the conversation. Where it lacks the summary or the card, or one of them does not show that it knows the conversation, as a refusal does not, the built-in summary runs; the README says how often the check errs. 0.12.1 took every untagged reply of 200 characters or more as the summary.
+- A call of Claude Code that never comes back no longer holds up a prompt or a compaction for good: segue goes on without it, after about five and a half seconds for a prompt and about 30 for a compaction.
+- Where Claude Code is late to say which session it is, or runs another one by the time a message is recorded, what one session was asked can no longer get into the record of another.
 - A reply that goes on to the card without closing `</summary>` no longer swallows it. In 0.12.1 this was the usual reason for a card without a plan.
 - Text of another session, a scheduled prompt, a skill or the application is no longer put back as your request. A message that the host does not vouch for is kept with a note.
 - The session-start script runs Python with `-I`. Before, it could import a module from the project folder, so a repository could have run code when a session with a finished Workflow run was resumed or compacted there.
 - A card pointer shipped inside a repository is no longer printed into the context.
 - With `CLAUDE_CONFIG_DIR` set, the list of the Task tools and the Workflow runs are read from there. Before, they were not found.
+- Codex: a session whose transcript had grown past half a gigabyte got no card at any later compaction, and nothing said so. The transcript is read in parts now, and a line too long to be read is left out and noted on the card. A compaction that ends without a card says so.
+- Codex: where two compactions began in the same millisecond, the one without a card is no longer said to be the last.
 
 ### Removed
 
