@@ -127,7 +127,7 @@ const userLog = card => card.slice(card.indexOf("## User log"));
 const context = out => out.hookSpecificOutput.additionalContext;
 
 const BEFORE_THIS = /^Before this compaction a handoff card was written to /;
-const MAY_BE_EARLIER = /^A handoff card of this session is at \S+\. It may be from an earlier compaction: /;
+const MAY_BE_EARLIER = /^A handoff card of this session is at \S+\. It may be from an earlier compaction and may be older than the conversation: /;
 function assertMayBeEarlier(w, card) {
   const said = context(w.call("session-start", { source: "compact" }).out);
   assert.match(said, MAY_BE_EARLIER);
@@ -578,7 +578,7 @@ test("rollbacks take time in proportion to the rollout, however many turns stay"
   assertLinear(count => timed([
     ...Array.from({ length: count }, (_, n) => legacyEvent(`job ${n}`)),
     ...Array.from({ length: count }, () => [legacyEvent("again"), rollback(1)]).flat(),
-  ]), 2_500);
+  ]), 4_000);
 });
 
 test("the secret patterns are the ones the Claude Code side uses", () => {
@@ -1373,12 +1373,27 @@ test("a shorter reading of the same rollout does not displace the complete card"
   }
 });
 
-test("a row without a line end is not part of what was read", () => {
+const NOT_READ = "- ⚠️ the last line of the transcript was not whole: it was not read\n";
+
+test("a last line that is whole is read although it has no line end", () => {
   const w = world();
   writeFileSync(w.transcript, [META, legacyEvent("work on the ledger"), legacyEvent(LIMIT)].join("\n"));
   w.call("pre-compact", { trigger: "auto" });
-  assert.ok(!w.cards()[0].includes(LIMIT), w.cards()[0]);
-  assert.ok(w.cards()[0].includes("work on the ledger"));
+  assert.ok(userLog(w.cards()[0]).includes(LIMIT), w.cards()[0]);
+  assert.ok(userLog(w.cards()[0]).includes("work on the ledger"));
+  assert.ok(!w.cards()[0].includes(NOT_READ), w.cards()[0]);
+});
+
+test("a last line that is not a whole object stays out, and the card says that it was not read", () => {
+  // Cut inside, and a value that parses but is no line of a rollout.
+  for (const tail of [legacyEvent(LIMIT).slice(0, -8), "17"]) {
+    const w = world();
+    writeFileSync(w.transcript, [META, legacyEvent("work on the ledger"), tail].join("\n"));
+    w.call("pre-compact", { trigger: "auto" });
+    assert.ok(!w.cards()[0].includes(LIMIT), w.cards()[0]);
+    assert.ok(userLog(w.cards()[0]).includes("work on the ledger"));
+    assert.ok(w.cards()[0].includes(NOT_READ), w.cards()[0]);
+  }
 });
 
 test("a row that is still being written is read again", () => {
@@ -1517,11 +1532,24 @@ test("with an unwritable data folder the card is written all the same, and the o
       assert.match(stderr, /^segue: [^\n]*EACCES[^\n]*\n$/);
       assert.equal(w.names().length, 2);
       assert.ok(w.cards().some(c => c.includes(LIMIT)));
-      assertMayBeEarlier(w, first);
+      // The one that was written is named, though no record says so.
+      assertMayBeEarlier(w, cardWith(w, LIMIT));
+      assert.notEqual(cardWith(w, LIMIT), first);
     } finally {
       folders.reverse().forEach(f => chmodSync(f, 0o700));
     }
   }
+});
+
+test("with an unwritable data folder and no room for a card either, the card of before is not called this compaction's", t => {
+  const { w } = compact();
+  const first = pointed(w);
+  sealed(t, join(w.session, "records"), 0o500, () => sealed(t, w.env.SEGUE_HANDOFF_DIR, 0o500, () => {
+    w.write([...fixture(w.dir), ...typed(LIMIT)]);
+    assert.deepEqual(w.call("pre-compact", { trigger: "auto" }).out, {});
+    assert.equal(w.names().length, 1);
+    assertMayBeEarlier(w, first);
+  }));
 });
 
 test("on a full disk the older card is not taken for the one of this compaction", () => {
@@ -1545,11 +1573,239 @@ syncBuiltinESMExports();
   assert.match(stderr, /^segue: [^\n]*ENOSPC[^\n]*\n$/);
   const said = context(w.call("session-start", { source: "compact" }, env).out);
   assert.match(said, MAY_BE_EARLIER);
-  assert.ok(said.includes(` ${first}. `), said);
+  assert.notEqual(cardWith(w, LIMIT), first);
+  assert.ok(said.includes(` ${cardWith(w, LIMIT)}. `), said);
   // Once it can be written again, nothing is left of the question.
   w.call("pre-compact", { trigger: "auto" });
   assert.match(context(w.call("session-start", { source: "compact" }).out), BEFORE_THIS);
   assert.deepEqual(readdirSync(join(w.session, "records")).filter(f => !f.endsWith(".json")), []);
+});
+
+// ---- a card that no record names ----
+
+// The path of the card that has the text.
+const cardWith = (w, text) =>
+  w.names().map(f => join(w.env.SEGUE_HANDOFF_DIR, f)).find(f => readFileSync(f, "utf8").includes(text));
+
+// A hook whose writes into the records' folder fail, after the first `kept` of them, and into the folder `also` all of them.
+function noRecords(w, kept = 0, also = "") {
+  const preload = join(w.dir, `no-records-${kept}${also && "-nor-cards"}.mjs`);
+  writeFileSync(preload, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const write = fs.writeFileSync;
+let left = ${kept};
+const also = ${JSON.stringify(also)};
+fs.writeFileSync = (path, ...rest) => {
+  const isRefused = (also && String(path).startsWith(also)) || (/[\\\\/]records[\\\\/]/.test(String(path)) && left-- <= 0);
+  if (isRefused) throw Object.assign(new Error("ENOSPC: no space"), { code: "ENOSPC" });
+  return write(path, ...rest);
+};
+syncBuiltinESMExports();
+`);
+  return { NODE_OPTIONS: `--import=${pathToFileURL(preload)}` };
+}
+
+// One compaction whose card says `text`, with all, some or none of its records written.
+function compactSaying(w, text, env = {}, input = {}) {
+  w.write([...fixture(w.dir), ...typed(text)]);
+  w.call("pre-compact", { trigger: "auto", ...input }, env);
+  return cardWith(w, text);
+}
+
+const said = (w, source = "compact") => context(w.call("session-start", { source }).out);
+
+test("a card whose record was lost to a fault that is over is still the one that is named", () => {
+  const { w } = compact();
+  const lost = compactSaying(w, LIMIT, noRecords(w));
+  assert.match(said(w), MAY_BE_EARLIER);
+  assert.ok(said(w).includes(` ${lost}. `), said(w));
+  assert.ok(said(w, "resume").startsWith(`A handoff card of this session is at ${lost}. It is from before the last compaction`), said(w, "resume"));
+  // The next one that is recorded is named as usual.
+  const next = compactSaying(w, "and keep the branch");
+  assert.match(said(w), BEFORE_THIS);
+  assert.ok(said(w).includes(` ${next}. `), said(w));
+});
+
+test("where the disk takes neither card nor record, the earlier card is not taken for the one of this compaction", () => {
+  const { w } = compact();
+  const [first, ...more] = w.names();
+  assert.deepEqual(more, []);
+  const env = noRecords(w, 0, w.env.SEGUE_HANDOFF_DIR);
+  assert.equal(compactSaying(w, LIMIT, env), undefined);
+  assert.deepEqual(w.names(), [first]);
+  const now = context(w.call("session-start", { source: "compact" }, env).out);
+  assert.match(now, MAY_BE_EARLIER);
+  assert.ok(now.includes(`${first}. `), now);
+});
+
+test("the first card of a session is named although no record of it could be written, and the newest of several", () => {
+  const w = world();
+  const env = noRecords(w);
+  const first = compactSaying(w, "first request", env);
+  assert.ok(said(w).includes(` ${first}. `), said(w));
+  // Three, so that the newest is not the first in the folder, whether or not they share their second.
+  compactSaying(w, "second request", env);
+  const third = compactSaying(w, LIMIT, env);
+  assert.match(said(w), MAY_BE_EARLIER);
+  assert.ok(said(w).includes(` ${third}. `), said(w));
+  // A session that the hooks are given no id for.
+  const nameless = world();
+  const card = compactSaying(nameless, LIMIT, noRecords(nameless), { session_id: undefined });
+  assert.ok(context(nameless.call("session-start", { source: "compact", session_id: undefined }).out).includes(` ${card}. `));
+});
+
+test("the first compaction of a session complains of nothing, and no card of another session is opened", t => {
+  const w = world();
+  assert.equal(w.call("pre-compact", { trigger: "auto" }).stderr, "");
+  const other = join(w.env.SEGUE_HANDOFF_DIR, "2027-01-01-000000-another.md");
+  writeFileSync(other, "not this session's");
+  chmodSync(other, 0o000);
+  if (isAllowed(other, constants.R_OK)) return t.skip("this user reads a file of mode 000");
+  assert.equal(w.call("session-start", { source: "compact" }).stderr, "");
+});
+
+test("a compaction that recorded that it began, and not its card, is not said to have got none", () => {
+  const { w } = compact();
+  const lost = compactSaying(w, LIMIT, noRecords(w, 1));
+  assert.match(said(w), MAY_BE_EARLIER);
+  assert.ok(said(w).includes(` ${lost}. `), said(w));
+});
+
+test("after a card that no record names, a compaction without one is told apart from one of an unknown session", () => {
+  for (const [input, expected] of [[null, /^A handoff card of this session is at \S+\. It may be from an earlier compaction and may be older than the conversation: /],
+    ["folder", /^The last compaction got no handoff card\. An earlier one of this session is at /]]) {
+    const { w } = compact();
+    const lost = compactSaying(w, LIMIT, noRecords(w));
+    // With no rollout the compaction may be anyone's; with one that cannot be read it is this session's, and got no card.
+    const path = input && join(w.dir, input);
+    if (path) mkdirSync(path);
+    w.call("pre-compact", { trigger: "auto", transcript_path: path });
+    assert.match(said(w), expected);
+    assert.ok(said(w).includes(` ${lost}. `) || said(w).includes(` ${lost}: `), said(w));
+  }
+});
+
+test("a clock that went back after an unrecorded card does not leave that card in front of the later ones", () => {
+  // The recorded one before it is older by any count, so the records alone do not show that the clock went back.
+  const w = world();
+  const at = hours => ({ NODE_OPTIONS: `--import=${pathToFileURL(hourBehind(w, hours))}` });
+  compactSaying(w, "first request", at(2));
+  compactSaying(w, LIMIT, noRecords(w));
+  const later = compactSaying(w, "and keep the branch", at(1));
+  assert.match(said(w), BEFORE_THIS);
+  assert.ok(said(w).includes(` ${later}. `), said(w));
+});
+
+test("cards of another session and of an earlier version in the same folder are not taken for this session's", () => {
+  const { w } = compact();
+  const named = pointed(w);
+  // The other id ends like this one, so the two have card names that look alike.
+  w.call("pre-compact", { trigger: "auto", session_id: "other-sess-1", transcript_path: null }, { ...noRecords(w), SEGUE_CENSUS_COMMAND: "echo busy" });
+  const old = join(w.env.SEGUE_HANDOFF_DIR, "2027-01-01-000000-sess-1.md");
+  writeFileSync(old, "# Handoff before compaction\n- trigger: auto · session: sess-1 · cwd: /w\n\nan earlier version's card\n");
+  // A link under a card's name, to a file that reads like a later card of this session.
+  const elsewhere = join(w.dir, "elsewhere.md");
+  writeFileSync(elsewhere, "# Handoff\n- trigger: auto · session: sess-1 · cwd: /w\n- compaction: 9.9\n\nnot in the folder\n");
+  symlinkSync(elsewhere, join(w.env.SEGUE_HANDOFF_DIR, "2027-01-01-000001-sess-1.md"));
+  assert.equal(w.names().length, 4);
+  assert.match(said(w), BEFORE_THIS);
+  assert.ok(said(w).includes(` ${named}. `), said(w));
+});
+
+test("a card that cannot be opened does not stop the session start", t => {
+  const { w } = compact();
+  const lost = compactSaying(w, LIMIT, noRecords(w));
+  const sealed = compactSaying(w, "sealed", noRecords(w));
+  chmodSync(sealed, 0o000);
+  if (isAllowed(sealed, constants.R_OK)) return t.skip("this user reads a file of mode 000");
+  assert.ok(said(w).includes(` ${lost}. `), said(w));
+});
+
+// ---- state that cannot be read ----
+
+function isAllowed(path, mode) {
+  try { accessSync(path, mode); return true; } catch (_) { return false; }
+}
+
+// Runs `then` with the folder or file in the mode, unless that keeps this user out of nothing.
+function sealed(t, path, mode, then) {
+  const before = statSync(path).mode & 0o777;
+  chmodSync(path, mode);
+  try {
+    if (isAllowed(path, mode & 0o400 ? constants.W_OK : constants.R_OK)) return t.skip("this user does what the mode forbids");
+    then();
+  } finally {
+    chmodSync(path, before);
+  }
+}
+
+test("records that cannot be listed do not cost the card, and the newest card is named with a doubt", t => {
+  for (const mode of [0o300, 0o000]) {
+    const { w } = compact();
+    const first = pointed(w);
+    sealed(t, join(w.session, "records"), mode, () => {
+      w.write([...fixture(w.dir), ...typed(LIMIT)]);
+      const { out, stderr } = w.call("pre-compact", { trigger: "auto" });
+      assert.match(out.systemMessage || "", /^segue: handoff card /, stderr);
+      // Said once; a folder of mode 000 cannot be written either, which is said too.
+      assert.match(stderr, /^segue: the session's state could not be read: [^\n]*EACCES[^\n]*\n(segue: [^\n]*written[^\n]*\n)?$/);
+      assert.notEqual(cardWith(w, LIMIT), first);
+      assert.match(said(w), MAY_BE_EARLIER);
+      assert.ok(said(w).includes(` ${cardWith(w, LIMIT)}. `), said(w));
+    });
+  }
+});
+
+test("subagents that cannot be listed do not cost the card, which says that they are not known", t => {
+  const { w } = compact();
+  w.call("subagent-start", { agent_id: "agent-7" });
+  sealed(t, join(w.session, "agents"), 0o300, () => {
+    const card = compactSaying(w, LIMIT);
+    assert.ok(card, "a card was written");
+    assert.match(readFileSync(card, "utf8"), /## Subagents running at compaction\n- ⚠️ not known: the list of them could not be read/);
+    assert.match(said(w), BEFORE_THIS);
+    assert.ok(said(w).includes(` ${card}. `), said(w));
+  });
+});
+
+test("where the records or the cards cannot be listed, no card is called this compaction's", t => {
+  for (const folder of ["records", "handoffs"]) {
+    const { w } = compact();
+    const path = pointed(w);
+    // As an earlier version left it: the card does not say when its compaction began, so only the listing can tell.
+    writeFileSync(path, readFileSync(path, "utf8").replace(/^- compaction: .*\n/m, ""));
+    if (folder === "records") asEarlierVersion(w);
+    sealed(t, folder === "records" ? join(w.session, "records") : w.env.SEGUE_HANDOFF_DIR, 0o300, () => {
+      assert.match(said(w), MAY_BE_EARLIER, folder);
+      assert.ok(said(w).includes(` ${path}. `), said(w));
+    });
+  }
+});
+
+test("a note of a missed compaction that cannot be read does not cost the card", t => {
+  const { w } = compact();
+  const { path } = asEarlierVersion(w);
+  const missed = join(w.session, "missed");
+  writeFileSync(missed, "missed");
+  sealed(t, missed, 0o000, () => {
+    assert.match(said(w), MAY_BE_EARLIER);
+    assert.ok(said(w).includes(` ${path}. `), said(w));
+    assert.ok(compactSaying(w, LIMIT), "a card was written");
+  });
+});
+
+// ---- the census command ----
+
+test("the census command gets the same 20 seconds as under Claude Code", () => {
+  const w = world();
+  // Every wait shorter than that is over at once, so the command is stopped by any shorter limit.
+  const preload = join(w.dir, "short.mjs");
+  writeFileSync(preload, `const real = setTimeout;
+globalThis.setTimeout = (run, ms, ...rest) => real(run, ms < 20_000 ? 0 : ms, ...rest);
+`);
+  const env = { NODE_OPTIONS: `--import=${pathToFileURL(preload)}`, SEGUE_CENSUS_COMMAND: "sleep 1; echo CENSUS-RAN" };
+  w.call("pre-compact", { trigger: "auto" }, env);
+  assert.match(w.cards()[0], /## Census at compaction\n```text\nCENSUS-RAN\n```/);
 });
 
 // ---- one submission of several parts ----

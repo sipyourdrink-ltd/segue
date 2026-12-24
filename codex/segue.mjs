@@ -31,7 +31,9 @@ const MIN_HANDOFF_CHARS = 200;
 const AGENT_TTL_MS = 6 * 60 * 60_000;
 // The hook is killed at 240 s. Everything here has to end below that.
 const TOTAL_MS = 225_000;
-const CENSUS_COMMAND_MS = 10_000;
+const GIT_MS = 10_000;
+// As long as hooks/register.ts gives the user's own census command.
+const CENSUS_COMMAND_MS = 20_000;
 // How long a command that was asked to stop has before it is made to.
 const GRACE_MS = 2000;
 // What is kept of a command's output while it runs.
@@ -175,11 +177,12 @@ function settings(env) {
   };
 }
 
-// The rollout: one JSON object per line. A row counts once it has its line end and parses; `bytes` is the size of those
-// that do, and `isTorn` says that the last row is not one of them.
+// The rollout: one JSON object per line. A row counts once it parses; the last one may lack its line end, as a whole
+// object does that is not still being written. `bytes` is the size of those that count, and `isTorn` says that the last
+// row is not one of them.
 function rowsOf(text) {
   const rows = text.split("\n");
-  let isTorn = rows.pop().trim() !== "";
+  let isTorn = !rows.at(-1).trim().startsWith("{") && rows.pop().trim() !== "";
   const hasTail = isTorn;
   const lines = [];
   let bytes = 0;
@@ -811,11 +814,11 @@ const GIT = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "
 
 // The machine's state at the moment of compaction, so the card rests on more than the transcript. Best effort.
 async function census(command, cwd) {
-  const said = async argv => {
-    const r = await run(argv, { cwd, timeout: CENSUS_COMMAND_MS });
+  const said = async (argv, timeout = GIT_MS) => {
+    const r = await run(argv, { cwd, timeout });
     return r.status === 0 ? r.stdout.trim() : "";
   };
-  if (command) return clip(redact(await said(["sh", "-c", command])), CENSUS_CHARS);
+  if (command) return clip(redact(await said(["sh", "-c", command], CENSUS_COMMAND_MS)), CENSUS_CHARS);
   if (!(await said([...GIT, "rev-parse", "--show-toplevel"]))) return "";
   const asked = ["status --porcelain=v1 --branch", "worktree list", "log --oneline -5", "stash list"];
   const answers = await Promise.all(asked.map(what => said([...GIT, ...what.split(" ")])));
@@ -983,15 +986,36 @@ function state(s, sessionId) {
     if (c) found.push({ ...c, isUnknown: c.isUnknown === true, isLegacy: true, read: 0, name: "card.json" });
     const missed = join(dir, "missed");
     if (existsSync(missed)) {
-      found.push({ isUnknown: readFileSync(missed, "utf8") === "unmatched", isLegacy: true, read: 0, name: "missed" });
+      let left = "unmatched";
+      try { left = readFileSync(missed, "utf8"); } catch (err) { unread(err); }
+      found.push({ isUnknown: left === "unmatched", isLegacy: true, read: 0, name: "missed" });
     }
     return found;
   };
+  // State that cannot be read is not known, which is said once; it never costs the card.
+  let isUnread = false;
+  const unread = err => {
+    if (!isUnread) process.stderr.write(`segue: the session's state could not be read: ${oneLine(err)}\n`);
+    isUnread = true;
+  };
+  // The names in a folder: none where it is no folder, null where it cannot be listed.
+  const list = folder => {
+    try {
+      return readdirSync(folder);
+    } catch (err) {
+      if (err.code === "ENOENT" || err.code === "ENOTDIR") return [];
+      unread(err);
+      return null;
+    }
+  };
+  let isUnlisted = false;
   // A record goes only when a better one is there, so one that goes while they are read calls for reading again.
   const records = () => {
     for (;;) {
       let isGone = false;
-      const names = existsSync(recordsDir) ? readdirSync(recordsDir).filter(f => f.endsWith(".json")) : [];
+      const listed = list(recordsDir);
+      if (!listed) isUnlisted = true;
+      const names = (listed || []).filter(f => f.endsWith(".json"));
       const found = names.map(name => {
         try {
           return { ...JSON.parse(readFileSync(join(recordsDir, name), "utf8")), name };
@@ -1013,11 +1037,32 @@ function state(s, sessionId) {
       isWarned = true;
     }
   };
+  // A compaction can write its card and then fail to write its record. The card itself says whose it is and when its
+  // compaction began, so the cards of a compaction that no record gives one can be told from the older ones.
+  const unrecorded = records => {
+    const recorded = new Set(records.filter(r => r.path).map(r => `${r.setBacks}.${r.read}`));
+    const names = list(s.handoffDir);
+    if (!names) isUnlisted = true;
+    const short = `-${safeName(sessionId).slice(-8)}`;
+    return (names || []).filter(name => name.includes(short)).flatMap(name => {
+      const path = join(s.handoffDir, name);
+      if (!isCard(path)) return [];
+      let header;
+      try { header = readFileSync(path, "utf8").split("\n\n")[0]; } catch (err) { unread(err); return []; }
+      const began = header.match(/^- compaction: (\d+)\.(\d+)$/m);
+      if (!began || !header.includes(` · session: ${sessionId || "unknown"} · `) || recorded.has(`${+began[1]}.${+began[2]}`)) return [];
+      return [{ path, setBacks: Number(began[1]), read: Number(began[2]) }];
+    });
+  };
   return {
+    unrecorded,
+    // Whether the records or the cards could not be listed: then no card is known to be the last compaction's.
+    isUnlisted: () => isUnlisted,
     agents() {
-      if (!existsSync(agentsDir)) return [];
+      const names = list(agentsDir);
+      if (!names) return null;
       const live = [];
-      for (const f of readdirSync(agentsDir).filter(f => f.endsWith(".json"))) {
+      for (const f of names.filter(f => f.endsWith(".json"))) {
         const a = json(join(agentsDir, f));
         if (a && a.agent_id && Date.now() - Date.parse(a.since) < AGENT_TTL_MS) live.push(a);
         else attempt(() => rmSync(join(agentsDir, f), { force: true }));
@@ -1098,8 +1143,9 @@ async function preCompact(s, e, st) {
   // Listed before the rollout is read, so that a compaction which begins after this one is not there yet. A record read
   // later than now means that the clock went back: this compaction then counts as one step further on.
   const earlierRecords = st.records();
-  const setBacks = earlierRecords.reduce((most, r) => Math.max(most, r.setBacks || 0), 0);
-  const isBehind = earlierRecords.some(r => (r.setBacks || 0) === setBacks && r.read > began);
+  const before = [...earlierRecords, ...st.unrecorded(earlierRecords)];
+  const setBacks = before.reduce((most, r) => Math.max(most, r.setBacks || 0), 0);
+  const isBehind = before.some(r => (r.setBacks || 0) === setBacks && r.read > began);
   record.setBacks = setBacks + (isBehind ? 1 : 0);
   let found;
   try {
@@ -1124,11 +1170,13 @@ async function preCompact(s, e, st) {
   const spoken = conversation(found.lines);
   const lines = spoken.units.flatMap(u => (u.line ? [u.line] : []));
   const { transcript, own } = read(spoken);
-  const agents = st.agents().map(a => ({ ...a, ...taskOf(lines, a.agent_id) }));
+  const listed = st.agents();
+  const agents = (listed || []).map(a => ({ ...a, ...taskOf(lines, a.agent_id) }));
   const machine = await census(s.censusCommand, cwd);
   const holder = found.missing ? st.holder(earlierRecords, found.missing) : "";
   const log = logSection(own, gapNote(found, holder));
   const running = agentsSection(agents);
+  const unlisted = listed ? "" : "## Subagents running at compaction\n- ⚠️ not known: the list of them could not be read";
   const facts = machine ? "## Census at compaction\n" + fence(machine) : "";
   if (!log && !running && !facts && !transcript) return { systemMessage: "segue: no handoff card (no transcript)" };
 
@@ -1141,9 +1189,11 @@ async function preCompact(s, e, st) {
     `- written by ${handoff ? `codex exec (${s.model || "default model"}) from the transcript and a census of the machine`
       : "segue (the model wrote no card) from the transcript"}: a hypothesis, not the truth\n` +
     (e.transcript_path ? `- transcript: ${e.transcript_path}\n` : "") +
+    (found.isTorn ? "- ⚠️ the last line of the transcript was not whole: it was not read\n" : "") +
+    `- compaction: ${record.setBacks}.${record.read}\n` +
     `- resume: read this card → ${own.length ? 'read "User log" → check both' : "check it"} against the repository's actual state → ` +
     `carry on ${hasSection(handoff, "Next steps") ? 'from "Next steps"' : own.length ? "from the open requests" : "with the work it describes"}\n\n` +
-    [handoff, running, facts, log].filter(Boolean).join("\n\n") + "\n");
+    [handoff, running || unlisted, facts, log].filter(Boolean).join("\n\n") + "\n");
 
   mkdirSync(s.handoffDir, { recursive: true, mode: 0o700 });
   // Written before the model is asked: a timeout or a killed hook then still leaves a card.
@@ -1201,14 +1251,20 @@ function sessionStart(s, e, st) {
   if (e.source !== "compact" && e.source !== "resume") return {};
   const records = st.records();
   const card = st.card(records);
-  if (!card) return {};
+  // The newest card that was written after that one and that no record names.
+  const newer = st.unrecorded(records).filter(c => !card || (c.path !== card.path && isAfter(c, card)))
+    .reduce((top, c) => (!top || isAfter(c, top) ? c : top), null);
+  const path = newer?.path || card?.path;
+  if (!path) return {};
   const older = "may be older than the conversation: where the two differ, the conversation and the machine are right.";
-  const missed = st.missed(records, card) || (st.isReadOnly() ? "unmatched" : "");
-  const gap = gapNote(card, st.earlierCard(card));
+  const missed = newer
+    ? records.some(r => !r.path && !r.isUnknown && isAfter(r, newer)) ? "missed" : "unmatched"
+    : st.isUnlisted() ? "unmatched" : st.missed(records, card) || (st.isReadOnly() ? "unmatched" : "");
+  const gap = newer ? "" : gapNote(card, st.earlierCard(card));
   const additionalContext = e.source !== "compact"
-    ? `A handoff card of this session is at ${card.path}. It is from before the last compaction and ${older}`
-    : missed === "missed" ? `The last compaction got no handoff card. An earlier one of this session is at ${card.path}: it ${older}`
-      : missed ? `A handoff card of this session is at ${card.path}. It may be from an earlier compaction: it ${older}`
+    ? `A handoff card of this session is at ${path}. It is from before the last compaction and ${older}`
+    : missed === "missed" ? `The last compaction got no handoff card. An earlier one of this session is at ${path}: it ${older}`
+      : missed ? `A handoff card of this session is at ${path}. It may be from an earlier compaction and ${older}`
         : pointer(card, s.censusCommand);
   return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: additionalContext + (gap && ` ${gap}`) } };
 }
