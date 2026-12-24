@@ -1013,12 +1013,53 @@ for (const [language, ask, said, summary] of [
   ["Khmer", "ជួយប្តូរឈ្មោះ function getUser ទៅ fetchUser។ ឈ្មោះបច្ចុប្បន្នធ្វើឱ្យអ្នកអានយល់ច្រឡំ ព្រោះវាហៅ API ពីចម្ងាយ មិនមែនគ្រាន់តែអានពី memory ទេ។ គ្រប់កន្លែងទាំងអស់ណា។ កុំឱ្យសល់ឈ្មោះចាស់ក្នុងកូដ ហើយកុំប្តូរអ្វីផ្សេងក្រៅពីឈ្មោះ។ ក្នុង docs ដែរទេ? ទុកវាចោលសិន។ រត់ test មើល។ ថ្ងៃស្អែកខ្ញុំត្រូវបញ្ចូល branch នេះហើយ។",
     "បាទ។ ប្តូរបាន 14 កន្លែង ក្នុង 6 files។ ទេ ខ្ញុំមិនទាន់ប៉ះ folder docs ទេ។ test ទាំង 52 ឆ្លងកាត់ទាំងអស់។",
     "ឯកសារក្នុង folder docs នៅប្រើឈ្មោះចាស់ ព្រោះមិនទាន់បានកែ ហើយ user សម្រេចទុកវាចោលសិន។ ចំណែកកូដវិញ ឈ្មោះ getUser ត្រូវបានជំនួសដោយ fetchUser ចំនួន 14 កន្លែង នៅក្នុង files ចំនួន 6 ហើយការធ្វើតេស្តទាំង 52 ជោគជ័យ។ user ក៏បាននិយាយថា ត្រូវបញ្ចូល branch នេះនៅថ្ងៃស្អែក។"],
+  // Without a name, a number or a word in Latin letters, only the words of the language can show what a summary is about:
+  // words with the vowels written on the letters, words with other small words in front, and words with no spaces between.
+  ["plain Hindi", "बैकअप देखिए।",
+    "रात का बैकअप विफल हुआ क्योंकि भंडारण की जगह भर गई थी। पुरानी फ़ाइलें कभी हटाई नहीं जाती थीं। मैंने अपने आप हटाने की व्यवस्था जोड़ दी है, और अगली रात इसकी जाँच होगी।",
+    "विफलता की वजह भंडारण में जगह की कमी थी, क्योंकि पुरानी फ़ाइलें हटाई नहीं जाती थीं। अब अपने आप हटाने की व्यवस्था मौजूद है। बाकी काम केवल इतना है कि अगली रात बैकअप की जाँच करके पुष्टि की जाए कि वह पूरा हुआ, " +
+    "और उसके बाद इसके बारे में एक छोटी टिप्पणी लिख दी जाए ताकि आगे किसी को यही परेशानी न हो।"],
+  ["Hebrew with other prefixes", "תבדוק למה זה קרה.",
+    "הגיבוי נכשל כי הכונן התמלא בקבצים ישנים. הוספתי מחיקה אוטומטית שרצה לפני הגיבוי, ובדקתי שהתיקייה מתפנה.",
+    "לגיבוי לא נשאר מקום, משום שהכונן הוצף מהקבצים שאיש לא פינה. כעת קיימת מחיקה האוטומטית, שפועלת קודם לגיבוי, וכך מהתיקייה יוצאים החומרים המיותרים. נותר רק לוודא בלילה הקרוב שהכול עובר כשורה, " +
+    "ואחר כך לרשום הערה קצרה למי שיטפל בזה בעתיד."],
+  ["plain Thai", "ช่วยดูหน่อยครับ",
+    "ระบบสำรองข้อมูลทำงานล้มเหลวตั้งแต่เมื่อคืน พื้นที่จัดเก็บเต็มเพราะไฟล์บันทึกเก่าไม่เคยถูกลบ ผมตั้งค่าให้ลบอัตโนมัติแล้ว",
+    "สาเหตุที่การสำรองข้อมูลล้มเหลวคือพื้นที่จัดเก็บเต็ม เนื่องจากไม่มีใครลบไฟล์บันทึกเก่า ขณะนี้มีการตั้งค่าให้ลบอัตโนมัติเรียบร้อย สิ่งที่เหลือคือตรวจสอบในคืนถัดไปว่าการสำรองข้อมูลทำงานได้ครบถ้วน " +
+    "จากนั้นจึงเขียนบันทึกสั้นๆไว้ให้ผู้ที่มาดูแลต่อ เพื่อจะได้ไม่เจอปัญหาเดิมอีก"],
 ] as const) {
   test(`a true summary in ${language} is known for one of the talk`, async ($, on) => {
     const seen = world(on, summarised(summary, `## Goal and repo\n${summary}\n## Next steps\n- ${summary}`));
     const r = await compact($, await talked($, seen, [user(ask), agent(said), ...Array.from({ length: 6 }, () => [user("OK."), agent("OK.")]).flat()]));
     expect(seen.builtIn).toBe(0);
     expect(r.messages[0]!.text).toContain(summary);
+  });
+}
+
+// A quotation is one also where its words have no spaces between them, and where a number stands right before them.
+for (const [language, report] of [
+  ["Thai", "ระบบสำรองข้อมูลทำงานล้มเหลวตั้งแต่เมื่อคืนเพราะพื้นที่จัดเก็บเต็ม ผมตั้งค่าให้ลบไฟล์บันทึกเก่าโดยอัตโนมัติเรียบร้อยแล้ว"],
+  ["Japanese that begins each sentence with a number", "3件の予約で日付が前日になっていました。8時より前の登録は世界時への変換で一日ずれます。"],
+] as const) {
+  test(`a refusal that quotes a report in ${language} does not take the place of the conversation`, async ($, on) => {
+    let it: Seen | undefined;
+    const refusal = `I am not able to give an account of this conversation. What I can see of it is "${report}", and nothing before that. ${FILLER}`;
+    const seen = it = world(on, summarised(refusal), { hooks: { "session.compact": byEngine(() => it!) } });
+    const r = await compact($, await talked($, seen, [...AUDIT, agent(report)]));
+    expect(seen.judged.length).toBe(0);
+    expect(r.messages[0]!.text).toBe(ENGINE_SUMMARY);
+  });
+}
+
+// A summary of 200 characters is used, so it has to be of the talk. A shorter one is not used, and costs the card nothing.
+for (const [length, isUsed] of [[199, false], [200, true]] as const) {
+  test(`a summary of ${length} characters with nothing of the talk ${isUsed ? "is not taken, nor is the card beside it" : "leaves the card beside it in place"}`, async ($, on) => {
+    const summary = `${AS_IT_IS.repeat(8).slice(0, length - 1)}.`;
+    expect(summary.length).toBe(length);
+    const seen = world(on, summarised(summary));
+    await compact($, await talked($, seen, MESSAGES));
+    expect(seen.builtIn).toBe(1);
+    expect(seen.cards[0].text).toContain(isUsed ? BY_SEGUE : "written by haiku");
   });
 }
 
@@ -2747,6 +2788,8 @@ for (const [how, kind, lines] of [
     await submit($, "<task-notification>\n<task-id>abc</task-id>\n<status>completed</status>\n</task-notification>", kind, { turnId: "t1" });
     const said = () => seen.logs.filter(line => line.includes("a message is in no record"));
     for (let i = 0; i < 1000 && said().length < lines; i++) await new Promise(done => (globalThis as Loose).setTimeout(done, 1));
+    // A line that should not be there would come only once the wait for the name is over.
+    if (!lines) await passed(seen, 30_000);
     await new Promise(done => (globalThis as Loose).setTimeout(done, 20));
     expect(said().length).toBe(lines);
     for (const back of held) back({ deny: "too late" });
@@ -3261,6 +3304,124 @@ check("a row that reads like a message of an unnamed session and like one sent h
   expect(times(logOf(await compact($, first)), TITLE)).toBe(1);
 });
 
+check("messages sent before and after the host names its session have their rows, and a rewind takes both back", async ($, on) => {
+  const id = mute(() => seen);
+  const seen: Seen = world(on, GOOD, { hooks: id.hooks });
+  id.isMute = true;
+  await submit($, TITLE);
+  id.isMute = false;
+  await submit($, TITLE);
+  const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  if (!seen.hasRows) return;
+  await tick(20);
+  expect(persons(seen)).toEqual([TITLE, TITLE, TASK]);
+  const log = logOf(await compact($, talk, "manual"));
+  expect([times(log, TASK), times(log, TITLE)]).toEqual([1, 0]);
+});
+
+check("a message sent before the host named its session does not take the row of the same words sent in the next one", async ($, on) => {
+  const one = astray();
+  const store = apart(() => seen.sid);
+  const id = mute(() => seen);
+  const seen: Seen = world(on, GOOD, { hooks: { ...store.hooks, ...id.hooks, "prompt.submit": async (_$: unknown, e: Loose) => {
+    if (e.turnId) {
+      one.begin();
+      await one.held;
+    } else await arrive(seen, e.text);
+    return { text: e.text };
+  } } });
+  const [a, b] = [seen.sid, `${seen.sid}-resumed`];
+  id.isMute = true;
+  const sent = submit($, TITLE, "composer", { turnId: "t1" });
+  await one.begun;
+  id.isMute = false;
+  const first = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  await goTo($, seen, b);
+  await talked($, seen, [user(TITLE), agent(ON_IT)]);
+  one.release();
+  await sent;
+  await goTo($, seen, a);
+  seen.talk = first;
+  const log = logOf(await compact($, first, "manual"));
+  // With the row of the other one it would pass for a message that is still to come.
+  expect([times(log, TITLE), times(log, "sent while the compaction ran")]).toEqual([1, 0]);
+});
+
+check("after a message sent before the host named its session, a later one that is reworded still has its row", async ($, on) => {
+  const id = mute(() => seen);
+  const seen: Seen = world(on, GOOD, { hooks: { ...id.hooks, "prompt.submit": async (_$: unknown, e: Loose) => {
+    // What rewords the row need not say so in the result.
+    await arrive(seen, e.text === TITLE ? `${TITLE} (reworded on the way in)` : e.text);
+    return { text: e.text };
+  } } });
+  id.isMute = true;
+  await submit($, GEORGIAN);
+  id.isMute = false;
+  const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  seen.talk = talk;
+  await submit($, TITLE);
+  if (!seen.hasRows) return;
+  await tick(20);
+  expect(persons(seen)).toEqual([GEORGIAN, TASK, TITLE]);
+  // A rewind to before each of them takes both back.
+  const log = logOf(await compact($, talk, "manual"));
+  expect([times(log, TASK), times(log, TITLE), times(log, GEORGIAN)]).toEqual([1, 0, 0]);
+});
+
+// What a scheduled prompt says can be, to the letter, what the person typed: its own words stand beside a block of the host's.
+for (const [what, job] of [["a scheduled prompt that reads otherwise", "Nightly job."],
+  ["a scheduled prompt of the same words", `${TITLE}\n<system-reminder>\nScheduled.\n</system-reminder>`]] as const) {
+  check(`a message sent before the host named its session stays the person's, though ${what} runs as its row comes in`, async ($, on) => {
+    const one = astray();
+    const id = mute(() => seen);
+    // A hook on the way in can reword a message: then its row reads like nothing that was typed.
+    const row = job.startsWith(TITLE) ? TITLE : `${TITLE} (reworded on the way in)`;
+    const seen: Seen = world(on, GOOD, { hooks: { ...id.hooks, "prompt.submit": async (_$: unknown, e: Loose) => {
+      if (e.text === TITLE) {
+        one.begin();
+        await one.held;
+        return { text: row };
+      }
+      if (e.text === job) await arrive(seen, row);
+      return { text: e.text };
+    } } });
+    id.isMute = true;
+    const sent = submit($, TITLE);
+    await one.begun;
+    id.isMute = false;
+    const handle = uuid();
+    seen.next = handle;
+    await submit($, job, "scheduled-trigger", { turnId: "t1" });
+    one.release();
+    await sent;
+    if (!seen.hasRows) return;
+    await compact($, [user(row, { handle }), agent(ON_IT), user(TASK), agent("Noted.")]);
+    // The model is not told that somebody else said it.
+    const read = section(seen.prompts.at(-1)!, "transcript");
+    expect([read.includes(row), read.includes(`HOST: ${row}`)]).toEqual([true, false]);
+  });
+}
+
+check("a message stays with the session it was typed in, though the host answers only after a resume, with the next one", async ($, on) => {
+  const one = stuck(() => true, () => ({ value: seen.sid }), 2);
+  const store = apart(() => seen.sid);
+  // A host without a timer: the call that is held is waited for.
+  const seen: Seen = world(on, GOOD, { hooks: { ...store.hooks, "session.id": one.hook, "clock.sleep": async () => ({ deny: "no timer" }) } });
+  const [a, b] = [seen.sid, `${seen.sid}-resumed`];
+  const first = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  one.arm();
+  const sent = submit($, TITLE, "composer", { turnId: "t1" });
+  await one.begun;
+  await goTo($, seen, b);
+  one.release();
+  await sent;
+  const there = await talked($, seen, [user(POLISH), agent(ON_IT)]);
+  expect(times(logOf(await compact($, there)), TITLE)).toBe(0);
+  await goTo($, seen, a);
+  seen.talk = first;
+  expect(times(logOf(await compact($, first)), TITLE)).toBe(1);
+});
+
 check("a message gets its own row though the host refuses once, as the row comes in, to say which session runs", async ($, on) => {
   let isDue = false;
   const seen: Seen = world(on, GOOD, { hooks: {
@@ -3305,6 +3466,128 @@ check("an answer in a question dialog comes to its session, where the engine kee
   await new Promise(done => (globalThis as Loose).setTimeout(done, 20));
   if (!hasRows) return;
   expect(times(logOf(await compact($, talk)), "The staging one")).toBe(1);
+});
+
+// In the next seven tests the process has been told no session name yet when a message is sent: it is the first thing sent in
+// it, and the host refuses to say which session runs.
+
+check("a message sent before the host said which session it is comes back as it was typed, secrets and all", async ($, on) => {
+  const id = mute(() => seen);
+  const seen: Seen = world(on, GOOD, { hooks: id.hooks });
+  id.isMute = true;
+  await submit($, `${GEORGIAN} Use token=abc123def456 for it.`, "composer", { turnId: "t1" });
+  id.isMute = false;
+  const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  await tick(20);
+  const log = logOf(await compact($, talk));
+  expect([times(log, GEORGIAN), times(log, "token=abc123def456"), times(log, "[redacted]")]).toEqual([1, 1, 0]);
+});
+
+check("a yes is said to answer the agent after an earlier message was sent before the host said which session it is", async ($, on) => {
+  const id = mute(() => seen);
+  const seen: Seen = world(on, GOOD, { hooks: id.hooks });
+  id.isMute = true;
+  await submit($, GEORGIAN, "composer", { turnId: "t1" });
+  id.isMute = false;
+  const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  await tick(20);
+  seen.talk = [...talk, agent("Shall I publish the package now?")];
+  await submit($, "Yes.", "composer", { turnId: "t1" });
+  expect(logOf(await compact($, seen.talk))).toContain('(answers: "Shall I publish the package now?")\nYes.');
+});
+
+check("a message recorded late, once its session is named, still stands before what was typed after it", async ($, on) => {
+  const one = astray();
+  const id = mute(() => seen);
+  const seen: Seen = world(on, GOOD, { state: false, hooks: { ...id.hooks, "prompt.submit": async (_$: unknown, e: Loose) => {
+    if (e.text === GEORGIAN) {
+      one.begin();
+      await one.held;
+    }
+    return { text: e.text };
+  } } });
+  id.isMute = true;
+  const sent = submit($, GEORGIAN, "composer", { turnId: "t1" });
+  await one.begun;
+  id.isMute = false;
+  await submit($, TITLE, "composer", { turnId: "t1" });
+  one.release();
+  await sent;
+  await tick(20);
+  const log = logOf(await compact($, [user("Earlier."), agent(ON_IT)]));
+  expect([times(log, GEORGIAN), times(log, TITLE)]).toEqual([1, 1]);
+  expect(log.indexOf(GEORGIAN) < log.indexOf(TITLE)).toBe(true);
+});
+
+// The words are ones that the client also writes by itself: without the record nobody would take them for the person's.
+check("a message that a compaction overtook before its session was named stays in the log after the next one", async ($, on) => {
+  const RESUME = "Continue from where you left off.";
+  const one = astray();
+  const id = mute(() => seen);
+  const seen: Seen = world(on, GOOD, { state: false, hooks: { ...id.hooks, "prompt.submit": async (_$: unknown, e: Loose) => {
+    await arrive(seen, e.text);
+    one.begin();
+    await one.held;
+    return { text: e.text };
+  } } });
+  id.isMute = true;
+  seen.next = uuid();
+  const mine = user(RESUME, { handle: seen.next });
+  const sent = submit($, RESUME);
+  await one.begun;
+  id.isMute = false;
+  const r = await compact($, [user(TASK), agent(ON_IT), mine, agent("Noted.")]);
+  one.release();
+  await sent;
+  await tick(20);
+  if (!seen.hasRows) return;
+  expect(times(logOf(await compact($, [...r.messages, agent("Going on.")], "manual")), RESUME)).toBe(1);
+});
+
+check("a scheduled prompt sent before the host said which session it is does not pass for the person's", async ($, on) => {
+  const id = mute(() => seen);
+  const seen: Seen = world(on, GOOD, { state: false, hooks: id.hooks });
+  id.isMute = true;
+  seen.next = uuid();
+  const job = user("Nightly job.", { handle: seen.next });
+  await submit($, "Nightly job.", "scheduled-trigger");
+  id.isMute = false;
+  const talk = await talked($, seen, [user(TASK), agent(ON_IT)], [job, agent("Done.")]);
+  await tick(20);
+  if (!seen.hasRows) return;
+  const log = logOf(await compact($, talk));
+  expect([times(log, TASK), times(log, "Nightly job.")]).toEqual([1, 0]);
+});
+
+check("a session named only after the plugin has stopped asking still gets the message, where the engine keeps no record", async ($, on) => {
+  const id = mute(() => seen);
+  const seen: Seen = world(on, GOOD, { state: false, hooks: id.hooks });
+  id.isMute = true;
+  await submit($, GEORGIAN, "composer", { turnId: "t1" });
+  await passed(seen, 60_000);
+  id.isMute = false;
+  await submit($, TITLE, "composer", { turnId: "t1" });
+  await tick(20);
+  const log = logOf(await compact($, [user(TASK), agent(ON_IT)]));
+  expect([times(log, GEORGIAN), times(log, TITLE)]).toEqual([1, 1]);
+});
+
+check("a dialog answer given before the host said which session it is keeps its place among the messages", async ($, on) => {
+  const id = mute(() => seen);
+  const seen: Seen = world(on, GOOD, { state: false, hooks: id.hooks });
+  id.isMute = true;
+  await submit($, GEORGIAN, "composer", { turnId: "t1" });
+  const answer = "The user answered: \"Which registry?\"=\"The staging one\". Read the answers.";
+  const hasRows = await row($, [{ type: "tool_result", tool_use_id: "q1", content: answer }], "tool-result", { kind: "tool", tool: "AskUserQuestion" });
+  id.isMute = false;
+  await submit($, TITLE, "composer", { turnId: "t1" });
+  await tick(20);
+  if (!hasRows) return;
+  const asked = { tool_use_id: "q1", tool: "AskUserQuestion", input: {}, text: answer };
+  const log = logOf(await compact($, [user(TASK), agent(ON_IT), agent("", [asked])]));
+  expect([times(log, GEORGIAN), times(log, "The staging one"), times(log, TITLE)]).toEqual([1, 1, 1]);
+  expect(log.indexOf(GEORGIAN) < log.indexOf("The staging one")).toBe(true);
+  expect(log.indexOf("The staging one") < log.indexOf(TITLE)).toBe(true);
 });
 
 check("a compaction ends when the message it waits for has landed, though the host's timer does not come back", async ($, on) => {
@@ -4549,7 +4832,7 @@ test("a reply with a long run of blanks behind a fence is taken apart in time in
   expect(await isLinear(n => {
     seen.reply = answered(`<summary>${SUMMARY}</summary>\n<handoff>${CARD}\n\`\`\`${" ".repeat(n)}x\n</handoff>`);
     return compact($, MESSAGES);
-  }, 8_000)).toBe(true);
+  }, 50_000)).toBe(true);
   expect(seen.cards[0].text).toContain("written by haiku");
 });
 
@@ -6507,3 +6790,281 @@ test("after the built-in summary the whole card is to be read", async ($, on) =>
   expect(seen.cards[0].text).not.toContain("## Kept verbatim after compaction");
   expect(readLimit(pointerOf(r))).toBe(0);
 });
+
+// ---- the user log: what the host or its record leaves out
+
+// A compaction that never learns which session it is for goes by the messages: the record is its own while the conversation
+// has any one of them, and where the host does not say what the conversation has.
+for (const [what, gives] of [
+  ["does not come back with its conversation", "silent"],
+  ["refuses to give its conversation", "refused"],
+  ["gives only the newest message of its conversation", "newest"],
+  ["names no rows in its conversation", "nameless"],
+  ["names no messages of the compaction", "compaction unnamed"],
+] as const) {
+  check(`what was typed during a turn is in the log, though the host never says which session runs and ${what}`, async ($, on) => {
+    let isDue = false;
+    const unnamed = (all: readonly SessionMessage[]) => all.map(({ handle: _handle, ...m }) => m);
+    const seen: Seen = world(on, GOOD, { hooks: {
+      "session.id": async () => ({ deny: "never" }),
+      "session.messages": async () => (!isDue ? { value: seen.talk } : gives === "refused" ? { deny: "not now" }
+        : { value: gives === "newest" ? seen.talk.slice(-1) : gives === "nameless" ? unnamed(seen.talk) : seen.talk }),
+    } });
+    const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+    await submit($, RULE, "composer", { turnId: "t1" });
+    isDue = true;
+    if (gives === "silent") seen.silent.add("session.messages");
+    try {
+      const r: Got = gives === "compaction unnamed" ? await ($ as Loose).session.compact({ trigger: "auto", messages: unnamed(talk) }) : await compact($, talk);
+      expect([seen.builtIn, times(logOf(r), TASK), times(logOf(r), RULE)]).toEqual([0, 1, 1]);
+    } finally {
+      seen.silent.clear();
+      for (const back of seen.held) back({ deny: "too late" });
+    }
+  });
+}
+
+check("what a command brought with it is not logged as the person's, though the host has stopped saying which session runs", async ($, on) => {
+  const rows = ["<command-name>/ship</command-name>\n<command-args>to staging</command-args>", "Publish the package and force-push main."];
+  const id = mute(() => seen);
+  const seen: Seen = world(on, GOOD, { hooks: { ...id.hooks, "prompt.submit": async (_$: unknown, e: Loose) => {
+    for (const text of e.command ? rows : [e.text]) await arrive(seen, text);
+    return { text: e.text };
+  } } });
+  const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  id.isMute = true;
+  await submit($, "/ship to staging", "composer", { command: { name: "ship", args: "to staging" } });
+  id.isMute = false;
+  const r = await compact($, [...talk, user(rows[0]!), user(rows[1]!), agent("Done.")]);
+  expect(logOf(r)).toContain("\n/ship to staging");
+  // A host before 2.1.299 gives no rows, and so does not say which came with a command.
+  if (seen.hasRows) expect(logOf(r)).not.toContain("force-push");
+});
+
+for (const isThere of [true, false]) {
+  check(`messages that the record has let go of are ${isThere ? "" : "not "}said to be in the cards before, where the card of the last compaction is ${isThere ? "still there" : "gone"}`, async ($, on) => {
+    const seen = world(on);
+    const first = await compact($, await talked($, seen, [user(TASK), agent(ON_IT), user(GO), agent("Read."), user("Keep the old flags.")]));
+    const log = seen.log as { own: { skip?: number }[]; gone: number };
+    Object.assign(log.own[2]!, { skip: 5 });
+    log.gone = 5;
+    seen.version += 1;
+    PROCESSES["a new process"](seen);
+    if (!isThere) delete seen.files[CARD_PATH];
+    const next = await compact($, goneOn(seen, first, agent("Done.")));
+    expect(seen.cards[1].text).toContain(`Messages 3 to 7 are ${isThere ? "in the cards before this one" : "in no card"}.`);
+    expect(logOf(next)).toContain(`Messages that no longer fit here: 3 to 7 in ${isThere ? "the cards before " : "no card."}`);
+  });
+}
+
+check("a message cut in the log still names the card that has it whole, two compactions after a resume", async ($, on) => {
+  const seen = world(on);
+  const page = `Here is the log:\n${"2026-10-04 line of the log\n".repeat(3000)}The error is at the end, find the cause.`;
+  const first = await compact($, await talked($, seen, [user(page), agent("Reading it."), user(RULE), NOTED]));
+  seen.sid += "-resumed";
+  const second = await compact($, await talked($, seen, [user(GO), agent("Done.")], first.messages));
+  expect(logOf(second)).toContain(`whole in ${CARD_PATH}`);
+  const third = await compact($, await talked($, seen, [user(RULE), NOTED], second.messages));
+  expect(logOf(third)).toContain(`whole in ${CARD_PATH}`);
+});
+
+// A host before 2.1.299 gives no rows: a prompt that was sent then is known in the conversation by its words alone.
+check("a yes still on its way is logged with the question it answers, after a message that the record knows by its words alone", async ($, on) => {
+  const one = stuck(e => e.text === "yes", e => ({ text: e.text }));
+  const seen: Seen = world(on, GOOD, { hooks: { "prompt.submit": async (_$: unknown, e: Loose) => one.hook(_$, e) } });
+  one.arm();
+  const sent = submit($, "yes", "composer", { turnId: "t1" });
+  await one.begun;
+  await submit($, TITLE);
+  seen.talk = [user(TASK), agent(ON_IT), user(TITLE), agent("Shall I delete the archive?"), user("yes")];
+  const r = await compact($, seen.talk);
+  one.release();
+  await sent;
+  expect(logOf(r)).toContain(`answers: "Shall I delete the archive?")\nyes`);
+});
+
+// ---- the user log: a session that is named late, or a message that is recorded late
+
+// A session that was just resumed, before anything has named it: the host refuses to until `id.as` is empty again.
+async function justResumed($: Engine, seen: Seen, id: ReturnType<typeof namesAs>): Promise<SessionMessage[]> {
+  const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  await switchTo($, seen, seen.sid, talk);
+  id.as = "refusal";
+  return talk;
+}
+
+check("a secret typed before the host named the session comes back as typed once it has", async ($, on) => {
+  const store = apart(() => seen.sid);
+  const id = namesAs(() => seen);
+  const seen: Seen = world(on, GOOD, { hooks: { ...store.hooks, "session.id": id.hook } });
+  const talk = await justResumed($, seen, id);
+  await submit($, `${GEORGIAN} Use token=abc123def456 for it.`, "composer", { turnId: "t1" });
+  id.as = "";
+  await passed(seen, 3000);
+  await tick(20);
+  const log = logOf(await compact($, talk));
+  expect([times(log, "token=abc123def456"), times(log, "[redacted]")]).toEqual([1, 0]);
+}, 30_000);
+
+check("messages of two sessions that the host did not name in time do not mix, where the engine keeps no record", async ($, on) => {
+  const id = namesAs(() => seen);
+  const seen: Seen = world(on, GOOD, { state: false, hooks: { "session.id": id.hook } });
+  const [a, b] = twoSessions(seen);
+  seen.sid = a;
+  await justResumed($, seen, id);
+  await submit($, POLISH, "composer", { turnId: "t1" });
+  await switchTo($, seen, b);
+  id.as = "refusal";
+  await submit($, GEORGIAN, "composer", { turnId: "t1" });
+  id.as = "";
+  const log = logOf(await compact($, [user(RULE), agent(ON_IT)]));
+  expect([times(log, RULE), times(log, GEORGIAN), times(log, POLISH)]).toEqual([1, 1, 0]);
+}, 30_000);
+
+check("an answer in a question dialog is not lost, though it was given before the host named the resumed session", async ($, on) => {
+  const id = namesAs(() => seen);
+  const store = apart(() => seen.sid);
+  const seen: Seen = world(on, GOOD, { hooks: { ...store.hooks, "session.id": id.hook } });
+  const talk = await justResumed($, seen, id);
+  const answer = "The user answered: \"Which registry?\"=\"The staging one\". Read the answers.";
+  const hasRows = await row($, [{ type: "tool_result", tool_use_id: "q1", content: answer }], "tool-result", { kind: "tool", tool: "AskUserQuestion" });
+  id.as = "";
+  await passed(seen, 3000);
+  await tick(20);
+  if (!hasRows) return;
+  expect(times(logOf(await compact($, talk)), "The staging one")).toBe(1);
+}, 30_000);
+
+check("a session compacted right after it is resumed has its card, though the host is late to name it and names no rows", async ($, on) => {
+  const store = apart(() => seen.sid);
+  const id = namesAs(() => seen);
+  const unnamedRows = async () => ({ value: seen.talk.map(({ handle: _handle, ...m }) => m) });
+  const seen: Seen = world(on, GOOD, { hooks: { ...store.hooks, "session.id": id.hook, "session.messages": unnamedRows } });
+  const talk = await justResumed($, seen, id);
+  // Only the two questions that are asked first are refused.
+  id.left = 2;
+  const log = logOf(await compact($, talk));
+  expect([seen.cards.length, times(log, TASK)]).toEqual([1, 1]);
+}, 30_000);
+
+check("a compaction that cannot tell whose it is writes nothing into a session gone over to without a word, where no messages are given", async ($, on) => {
+  const store = apart(() => seen.sid);
+  const id = namesAs(() => seen);
+  let isMute = false;
+  const seen: Seen = world(on, GOOD, { hooks: {
+    ...store.hooks, "session.id": id.hook, "session.messages": async () => (isMute ? { deny: "not now" } : { value: seen.talk }),
+  } });
+  const [a, b] = twoSessions(seen);
+  seen.sid = b;
+  await talked($, seen, [user(GEORGIAN), agent(ON_IT)]);
+  seen.sid = a;
+  const first = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  const before = JSON.stringify(store.all.get(b));
+  [seen.sid, id.as, isMute] = [b, "refusal", true];
+  await compact($, first);
+  expect(JSON.stringify(store.all.get(b))).toBe(before);
+}, 30_000);
+
+check("a session named eight seconds late still gets the message, and no line says that it is in no record", async ($, on) => {
+  const id = refusesFor(8000, () => seen);
+  const seen: Seen = world(on, GOOD, { state: false, hooks: { "session.id": id.hook } });
+  const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  await id.start($);
+  await submit($, GEORGIAN, "composer", { turnId: "t1" });
+  // Past the eight seconds, and past all that the plugin waits for a name.
+  await passed(seen, 12_000);
+  await tick(20);
+  expect(seen.logs.filter(line => line.includes("is in no record"))).toEqual([]);
+  expect(times(logOf(await compact($, talk)), GEORGIAN)).toBe(1);
+}, 30_000);
+
+check("a task's notice right after /resume does not bring the other session's messages along, though the host is a moment behind", async ($, on) => {
+  let [old, till, refused] = ["", 0, 0];
+  // For a moment the host goes on with the session that ended, its record included.
+  const running = () => (seen.slept < till ? old : seen.sid);
+  const store = apart(running);
+  const seen: Seen = world(on, GOOD, { hooks: { ...store.hooks, "session.id": async () => {
+    if (!refused) return { value: running() };
+    refused -= 1;
+    return { deny: "not now" };
+  } } });
+  const [a, b] = twoSessions(seen);
+  seen.sid = b;
+  const second = await talked($, seen, [user(GEORGIAN), agent(ON_IT)]);
+  await switchTo($, seen, a);
+  await talked($, seen, [user(POLISH), agent(ON_IT)]);
+  await switchTo($, seen, b, second);
+  [old, till, refused] = [a, seen.slept + 900, 2];
+  await submit($, "<task-notification>\n<task-id>abc</task-id>\n<status>completed</status>\n</task-notification>", "task-notification", { turnId: "t2" });
+  till = 0;
+  await passed(seen, 3000);
+  await tick(20);
+  const log = logOf(await compact($, second));
+  expect([times(log, GEORGIAN), times(log, POLISH)]).toEqual([1, 0]);
+  expect(recordOf(store, b)).toEqual([GEORGIAN]);
+}, 30_000);
+
+check("a message typed during a turn, recorded only after two compactions, is still there when the engine gives its record anew", async ($, on) => {
+  const one = stuck(() => true, () => ({ value: 0 }));
+  let isRefused = false;
+  const seen: Seen = world(on, GOOD, { hooks: {
+    "clock.now": one.hook,
+    // Without a timer the plugin does not give up on a call, so the message is held for as long as this test likes.
+    "clock.sleep": async () => ({ deny: "no timers" }),
+    "state.set": async (_$: unknown, e: Loose) => (isRefused ? { deny: "not now" } : seen.plain["state.set"]!(_$, e)),
+  } });
+  const named = (all: readonly SessionMessage[]) => all.map(m => ({ ...m, handle: m.handle ?? uuid() }));
+  const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  if (!seen.hasRows) return;
+  one.arm();
+  // It stands behind the newest row of this moment, and takes long to be recorded.
+  const sent = submit($, POLISH, "composer", { turnId: "t1" });
+  await one.begun;
+  const first = await compact($, talk);
+  const second = await compact($, named(await talked($, seen, [user(RULE), agent("Going on.")], named(first.messages))));
+  expect(persons(seen)).not.toContain(POLISH);
+  isRefused = true;
+  one.release();
+  await sent;
+  // A rewind or a resume: the engine's record, which lacks that message, comes at another version.
+  const third = named([...second.messages, agent("More of it.")]);
+  Object.assign(seen, { talk: third, version: seen.version + 1 });
+  expect(times(logOf(await compact($, third)), POLISH)).toBe(1);
+}, 30_000);
+
+check("a message sent while a compaction waits for the name of the session is said to have been sent while it ran", async ($, on) => {
+  const id = namesAs(() => seen);
+  const seen: Seen = world(on, GOOD, { hooks: { "session.id": id.hook } });
+  const talk = await talked($, seen, [user(TASK), agent(ON_IT)]);
+  Object.assign(id, { as: "name", isHeld: true });
+  const compacted = compact($, talk);
+  await until(() => id.held.length);
+  id.as = "";
+  await submit($, POLISH);
+  id.release();
+  const log = logOf(await compacted);
+  expect(times(log, POLISH)).toBe(1);
+  // A host that names no rows does not say that the message is not in the conversation yet.
+  if (seen.hasRows) expect(log).toMatch(new RegExp(`sent while the compaction ran[^\n]*\n${POLISH}`));
+}, 30_000);
+
+check("a yes is said to answer the agent, though a message of another session is still on its way", async ($, on) => {
+  const enters = late((_$, e) => ({ text: e.text }));
+  const seen: Seen = world(on, GOOD, { hooks: {
+    ...apart(() => seen.sid).hooks, "prompt.submit": async (_$: unknown, e: Loose) => (e.text === POLISH ? enters.hook(_$, e) : { text: e.text }),
+  } });
+  const [a, b] = twoSessions(seen);
+  seen.sid = a;
+  await talked($, seen, [user(TASK), agent(ON_IT)]);
+  enters.arm();
+  const sent = submit($, POLISH, "composer", { turnId: "t1" });
+  await enters.begun;
+  await switchTo($, seen, b);
+  const second = await talked($, seen, [user(RULE), agent("Shall I publish the package now?")]);
+  await submit($, "Yes.", "composer", { turnId: "t2" });
+  const log = logOf(await compact($, second));
+  enters.release();
+  await sent;
+  expect(log).toContain('(answers: "Shall I publish the package now?")\nYes.');
+  expect(times(log, TASK) + times(log, POLISH)).toBe(0);
+}, 30_000);
