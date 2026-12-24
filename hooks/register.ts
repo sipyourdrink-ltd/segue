@@ -702,10 +702,13 @@ function leave(sid: string): void {
   silent.delete("session.id");
 }
 // For a moment after its end the host still runs the session that ended: its name, its store and its messages are what it gives.
-// That is over with another name, or after a second; a host without a timer has moved by the time it says so.
+// That is over with another name, or after a second; a host without a timer has moved by the time it says so. The second is
+// slept through twice, whole and in halves: one call that is refused or never comes back does not end it or keep it open.
 function moved($: Engine, at: Stay): Promise<unknown> {
   const settle = () => { at.before = ""; };
-  at.settled ??= (async () => $.clock.sleep(LEAVING_MS))().then(settle, settle);
+  const whole = async () => $.clock.sleep(LEAVING_MS);
+  const halves = async () => { for (let i = 0; i < 2; i++) await $.clock.sleep(LEAVING_MS / 2); };
+  at.settled ??= Promise.any([whole(), halves()]).then(settle, settle);
   return Promise.race([at.named, at.settled]);
 }
 // The stay in which something is read from now on.
@@ -1755,7 +1758,7 @@ const namesOf = (messages: readonly Named[]): Set<string> =>
 
 // The newest messages of the conversation, and the last of them by name. A host that does not know how to give a few gives
 // them all. Where those have no names, it is how many there are.
-async function newest($: Engine, memory: Memory): Promise<{ messages: readonly Named[]; after: string }> {
+async function newest($: Engine, memory: Memory, isAgain = false): Promise<{ messages: readonly Named[]; after: string }> {
   const from = await arrived($);
   let got: unknown;
   try { got = await inTime($, $.session.messages({ last: RECENT }), "session.messages"); } catch (_) { /* asked again below, for all of them */ }
@@ -1767,7 +1770,10 @@ async function newest($: Engine, memory: Memory): Promise<{ messages: readonly N
       if (Array.isArray(all)) messages = all as readonly Named[];
     } catch (_) { /* a host that does not give them: the compaction looks in its own transcript */ }
   }
-  if (!await isAtHome($, memory, from)) return { messages: [], after: "" };
+  if (!await isAtHome($, memory, from)) {
+    // The same session can have been resumed meanwhile: without its place a message could be taken for an older one that reads alike.
+    return !isAgain && isTold && stay !== from && await isAtHome($, memory) ? newest($, memory, true) : { messages: [], after: "" };
+  }
   return { messages: messages || [], after: name || nameOf(messages?.[messages.length - 1]) || (messages ? `#${messages.length}` : "") };
 }
 

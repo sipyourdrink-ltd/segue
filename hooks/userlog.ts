@@ -745,11 +745,13 @@ export function gather(log: Log, messages: readonly Message[], whole: ReadonlyMa
     // that is left over in both is the same, and stands where the log has it. Of a message with a row that is not in the
     // transcript, the order of the record says whether the row is gone or still to come. Of any other it says nothing: no
     // message behind the log is that one, and only the place that it was typed at can say that it came later. A short reply
-    // without a place can be another one.
+    // without a place can be another one, and so can one that reads like a line with others after it: the person can have
+    // gone back to what they said first. Twice in the log is better than lost.
     const over = inOrder.flatMap(([e, l]) => (e && !l && !found.has(e) ? [e] : []));
     const inFront = new Set(first < 0 ? log.own : log.own.slice(0, first));
-    const isOld = (e: Entry, line: Entry) =>
-      (e.after ? isBefore(e.after) : e.isUnplaced || !isShortReply(e.text) || Boolean(e.to && e.to === line.to));
+    const last = carried[carried.length - 1]?.e;
+    const isOld = (e: Entry, line: Entry) => (e.after ? isBefore(e.after)
+      : e.isUnplaced || (!isShortReply(e.text) && line.sum === last?.sum) || Boolean(e.to && e.to === line.to));
     const isSame = (e: Entry, l: Line) => l.e!.sum === e.sum && (!e.to || !l.e!.to || e.to === l.e!.to) &&
       (isInTranscript(e) ? inFront.has(e) && isInLog(e, l) : isInLog(e, l) || (!l.isLate && isOld(e, l.e!)));
     const laid = inOrder.map(([e, l]): Pair => {

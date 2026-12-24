@@ -68,7 +68,8 @@ function world(on: On, reply: Loose = GOOD, { git = true, disk = true, files = {
     sid: sessionId || `01234567-${sessions++}`, talk: [] as readonly SessionMessage[], keeps: state, reply,
     moment: undefined as { value: Log; version: number } | undefined,
     $: undefined as Loose, rows: [] as { id: string; text: string }[], next: undefined as string | undefined, left: new WeakSet<object>(),
-    beneath: {} as Record<string, (_$: unknown, e: Loose) => Loose>,
+    // What answers the plugin, and what would without the hooks of the test.
+    beneath: {} as Record<string, (_$: unknown, e: Loose) => Loose>, plain: {} as Record<string, (_$: unknown, e: Loose) => Loose>,
     // Calls that do not come back any more, what lets them come back after all, and how many ms were slept. What sleeps side
     // by side wakes in its order, one moment after another.
     silent: new Set<string>(), held: [] as ((answer: Loose) => void)[], slept: 0, sleepers: [] as { until: number; wake: () => void }[],
@@ -153,6 +154,7 @@ function world(on: On, reply: Loose = GOOD, { git = true, disk = true, files = {
     "session.compact": async () => { seen.builtIn += 1; return { messages: [user(BUILT_IN)] }; },
     "session.end": async (_$, e) => ({ sessionId: e.sessionId }),
   };
+  seen.plain = beneath;
   seen.beneath = { ...beneath, ...hooks };
   for (const [name, hook] of Object.entries(seen.beneath)) {
     on(name as "*", ((x: unknown, e: Loose) => (seen.silent.has(name) ? new Promise(back => { seen.held.push(back); }) : hook(x, e))) as Loose);
@@ -2442,6 +2444,79 @@ for (const reason of ["resume", "clear"] as const) {
     till = 0;
     const log = logOf(await compact($, await talked($, seen, [user(GEORGIAN), agent(ON_IT)])));
     expect([recordOf(store, a), times(log, RULE), times(log, POLISH)]).toEqual([[POLISH], 1, 0]);
+  }, 30_000);
+}
+
+// The second after an end is slept through in more than one call, so that a single one cannot decide it.
+for (const [how, lost] of [["is refused", async () => ({ deny: "not now" })], ["never comes back", () => new Promise<Loose>(() => {})]] as const) {
+  const failing = (seen: () => Seen) => {
+    const it = {
+      isDue: false,
+      hook: async (_$: unknown, e: Loose) => {
+        if (!it.isDue || e.ms !== 1000) return seen().plain["clock.sleep"]!(_$, e);
+        it.isDue = false;
+        return lost();
+      },
+    };
+    return it;
+  };
+  check(`a message right after /clear is not the old session's where one timer ${how}`, async ($, on) => {
+    let [old, till] = ["", 0];
+    const running = () => (seen.slept < till ? old : seen.sid);
+    const store = apart(running);
+    const timer = failing(() => seen);
+    const seen: Seen = world(on, GOOD, { hooks: { ...store.hooks, "session.id": async () => ({ value: running() }), "clock.sleep": timer.hook } });
+    const [a, b] = twoSessions(seen);
+    seen.sid = a;
+    await talked($, seen, [user(POLISH), agent(ON_IT)]);
+    await switchTo($, seen, b, [], "clear");
+    [old, till, timer.isDue] = [a, seen.slept + 200, true];
+    await submit($, RULE, "composer", { turnId: "t1" });
+    till = 0;
+    const log = logOf(await compact($, await talked($, seen, [user(GEORGIAN), agent(ON_IT)])));
+    expect([timer.isDue, recordOf(store, a), times(log, RULE)]).toEqual([false, [POLISH], 1]);
+  }, 30_000);
+  check(`a compaction after /resume of the same session goes on where one timer ${how}`, async ($, on) => {
+    const store = apart(() => seen.sid);
+    const timer = failing(() => seen);
+    const seen: Seen = world(on, GOOD, { hooks: { ...store.hooks, "clock.sleep": timer.hook } });
+    const first = await talked($, seen, [user(TASK), agent(ON_IT)]);
+    await switchTo($, seen, seen.sid, first);
+    timer.isDue = true;
+    const start = seen.slept;
+    expect(times(logOf(await compact($, first)), TASK)).toBe(1);
+    expect(timer.isDue).toBe(false);
+    expect(seen.slept - start < 5000).toBe(true);
+  }, 30_000);
+}
+
+// The record of the conversation is gone, as with a client that did not keep it, and the log in it is all there is.
+for (const isResumed of [true, false]) {
+  check(`who goes back to what they said first has said it last, ${isResumed ? "also where the session is resumed meanwhile" : "also where the host gives no messages"}`, async ($, on) => {
+    const store = apart(() => seen.sid);
+    let isDue = false;
+    const seen: Seen = world(on, GOOD, { hooks: { ...store.hooks, "session.messages": async () => {
+      if (!isDue) return { value: seen.talk };
+      if (!isResumed) return { deny: "not now" };
+      isDue = false;
+      const { talk } = seen;
+      await switchTo($, seen, seen.sid, talk);
+      return { value: talk };
+    } } });
+    const [a, b] = twoSessions(seen);
+    seen.sid = a;
+    const first = await talked($, seen, [user(RULE), agent(ON_IT), user(GEORGIAN), agent(ON_IT)]);
+    const r = await compact($, first);
+    seen.sid = b;
+    const second = [...r.messages, { ...agent("Going on."), handle: uuid() }];
+    Object.assign(seen, { talk: second, moment: undefined });
+    isDue = true;
+    await submit($, RULE, "composer", { turnId: "t1" });
+    isDue = false;
+    const log = logOf(await compact($, [...second, { ...agent("More of it."), handle: uuid() }]));
+    expect(times(log, GEORGIAN)).toBe(1);
+    expect(log.lastIndexOf(RULE) > log.indexOf(GEORGIAN)).toBe(true);
+    expect(times(log, RULE)).toBe(2);
   }, 30_000);
 }
 
