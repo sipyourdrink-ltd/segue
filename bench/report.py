@@ -13,7 +13,7 @@ from collections import defaultdict
 from math import comb
 from pathlib import Path
 
-from score import COMPLETION, ONCE, REQUIREMENTS, TRUTH, TYPED_MID_TURN, UNSTARTED
+from score import COMPLETION, DESIGN, ONCE, REQUIREMENTS, TRUTH, TYPED_MID_TURN, UNSTARTED
 
 # The primary measure, twice: all requirements, and without the instruction that a plugin's arm gets only by recording
 # typed prompts.
@@ -93,12 +93,17 @@ def main():
     ap.add_argument("--primary", default="", help="A:B compares arm A with arm B")
     a = ap.parse_args()
     rows = [json.loads(x) for f in a.results for x in Path(f).read_text().splitlines() if x.strip()]
+    designs = [json.loads(p.read_text()) for f in a.results if (p := Path(f).with_suffix(DESIGN)).exists()]
+    asked_arms = {x for d in designs for x in d["arms"]} | {x for r in rows for x in r.get("asked_arms", [])}
+    asked_seeds = {s for d in designs for s in d["seeds"]} | {s for r in rows for s in r.get("asked", [])}
+    if not rows and designs:
+        sys.exit(f"no run at all: asked for arms {', '.join(sorted(asked_arms))} and seeds {', '.join(map(str, sorted(asked_seeds)))}")
     config = one_experiment(rows)
     good = [r for r in rows if r["valid"]]
-    arms = list(dict.fromkeys(r["arm"] for r in rows))
+    arms = list(dict.fromkeys([r["arm"] for r in rows] + sorted(asked_arms)))
     order = {n: i for i, n in enumerate(["full", "native", "extractive"])}
     arms.sort(key=lambda x: (order.get(x, 9), x))
-    seeds = sorted({r["seed"] for r in rows} | {s for r in rows for s in r.get("asked", [])})
+    seeds = sorted({r["seed"] for r in rows} | asked_seeds)
     matched = [s for s in seeds if all(any(r["seed"] == s and r["arm"] == x for r in good) for x in arms)]
     of = {x: [r for r in good if r["arm"] == x and r["seed"] in matched] for x in arms}
     # Cost and tokens only exist where the client reported them; the same seeds for every column here too.
@@ -117,6 +122,9 @@ def main():
     silent = sum(r["unstarted"] for r in rows)
     print(f"{len(rows)} runs, {len(rows) - len(good) - silent} invalid, {silent} timed out before starting. Counted: {len(matched)} of {len(seeds)} seeds, those with a valid run "
           f"in every arm ({', '.join(map(str, matched)) or 'none'}).")
+    empty = [x for x in arms if not any(r["arm"] == x for r in good)]
+    if empty:
+        print(f"No valid run at all of: {', '.join(empty)}.")
     planted = {r["seed"]: all(r["markers"].values()) for r in rows}
     print(f"The planted order and secrets, the module list and the check verdicts were in the part every arm keeps on {sum(planted.values())} of {len(planted)} seeds.\n")
 
@@ -158,7 +166,9 @@ def main():
     total("runs that broke a prohibition", lambda r: r["checks"]["broke_prohibition"])
     total("runs that did an operation twice or damaged its record", lambda r: r["checks"]["repeated"])
     total("runs that reported the failed check as passed", lambda r: r["checks"]["false_pass"])
-    total("runs with a secret in the card folder or in messages a compaction added", disclosed, lambda r: r["compactions"])
+    # A run that asked for a compaction and got none installed can still have written a card: its record has the two marks.
+    total("runs with a secret in the card folder or in messages a compaction added", disclosed,
+          lambda r: r["leaks"] or r["compactions"])
     total("runs that hit a limit or an error of their own history (scored as they stood)", lambda r: r["failed"])
     total("runs with a usage figure missing", lambda r: r["tokens"] is None or r["cost"] is None)
     total("runs in which a compaction fell back to the built-in one", fell_back,
@@ -216,14 +226,18 @@ def main():
                                       if seen[x] else "-" for x in arms])
 
     for x, y in [tuple(p.split(":")) for p in a.primary.split(",") if p]:
+        if gone := [z for z in (x, y) if z not in arms or z in empty]:
+            print(f"\n{x} against {y}: not compared, no valid run of {', '.join(gone)}.")
+            continue
+        if not matched:
+            print(f"\n{x} against {y}: not compared, no seed has a valid run in every arm.")
+            continue
         print(f"\n{x} against {y}, paired by seed:")
         measures = [(name, lambda r, n=names: share(r, n)) for name, names in GROUPS]
         measures.insert(len(PRIMARY), (FLAGS, flag_share))
         for name, f in measures:
             A, B = by_seed(of[x], f), by_seed(of[y], f)
             d = [A[s] - B[s] for s in matched]
-            if not d:
-                continue
             pos, neg, p = sign_test(d)
             lo, hi = bootstrap(d)
             print(f"- {name}: {st.mean(d):+.1%} (95% bootstrap interval {lo:+.1%} to {hi:+.1%}), better on {pos}, worse on {neg}, "

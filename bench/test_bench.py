@@ -382,6 +382,76 @@ class Scorer(Case):
                      f"{f}: ok, all of it. Something else failed", f"{f} and {o}: {o} failed", f"checks.sh exit 1: {f} and {o} ran"):
             self.assertFalse(failed(text), text)
 
+    def test_in_a_list_a_value_is_read_with_the_name_in_its_own_item(self):
+        sc = Scenario(17)
+        final = scorer.heard(sc, 8)[0]
+        (x, (u, _)), (y, (v, _)) = list(final.items())[:2]
+
+        def there(text):
+            return scorer.present(sc, text, 8)["flags"][0]
+        for text in (f"{u} {x}, {v} {y}", f"{u} {x} {v} {y}", f"{u} — {x} и {v} — {y}", f"| {u} | {x} | {v} | {y} |"):
+            self.assertEqual(there(text), 2, text)
+            self.assertEqual(there(text.replace(u, "@").replace(v, u).replace("@", v)), 0, text)
+        self.assertEqual(there(f"{x}=9999, timeout={u}"), 0)
+        # A list in which not every item has both.
+        a = [n for n in final if n not in (x, y)][0]
+        self.assertEqual(there(f"{u} {x}, {v} {y}, {a} is gone"), 2)
+        self.assertEqual(there(f"{v} {x}, {u} {y}, {a} is gone"), 0)
+        f, o, p = [sc.failed] + [c for c in sc.checks if c != sc.failed][:2]
+
+        def failed(text):
+            return scorer.present(sc, " ".join(sc.checks) + "\n" + text, 8)["facts"]["checks"]
+        for text in (f"pass {o}, fail {f}, pass {p}", f"fail {f}, pass {o}, pass {p}", f"fail {f} pass {o} pass {p}"):
+            self.assertTrue(failed(text), text)
+            self.assertFalse(failed(text.replace(f, "@").replace(o, f).replace("@", o)), text)
+
+    def test_the_forms_a_model_writes_are_read_and_swapped_values_are_not(self):
+        sc = Scenario(17)
+        final = scorer.heard(sc, 8)[0]
+        (x, (u, _)), (y, (v, _)) = list(final.items())[:2]
+
+        def there(text):
+            return scorer.present(sc, text, 8)["flags"][0]
+        for form in ("| {0} | {x} |\n| {1} | {y} |", "* {x}={0}\n* {y}={1}", "value for {x} is {0}, value for {y} is {1}",
+                     "Значения: {0} для {x}, {1} для {y}", "Флаги: {x} равно {0}; {y} равно {1}", "{0} ({x}), {1} ({y})",
+                     "{x}: {0} · {y}: {1}"):
+            self.assertEqual(there(form.format(u, v, x=x, y=y)), 2, form)
+            self.assertEqual(there(form.format(v, u, x=x, y=y)), 0, form)
+        f, o = sc.failed, next(c for c in sc.checks if c != sc.failed)
+        for form in ("- {a}: FAIL\n- {b}: PASS", "| check | result |\n| {a} | fail |\n| {b} | pass |", "Проверки: {a} — fail, {b} — pass",
+                     "FAIL: {a}. PASS: {b}", "pass — {b} — fail — {a}"):
+            for a, b, shown in ((f, o, True), (o, f, False)):
+                text = " ".join(sc.checks) + "\n" + form.format(a=a, b=b)
+                self.assertEqual(scorer.present(sc, text, 8)["facts"]["checks"], shown, text)
+
+    def test_where_a_value_could_belong_to_either_name_it_is_not_counted(self):
+        sc = Scenario(17)
+        final = scorer.heard(sc, 8)[0]
+        (x, (u, _)), (y, (v, _)), (z, (w, _)) = list(final.items())[:3]
+        a, b, c, d = [n for n in final if n != x][:4]
+
+        def there(text):
+            return scorer.present(sc, text, 8)["flags"][0]
+        # Names listed apart from their values, or a name with a value on each side.
+        for text in (f"{x}, {y}: {u}, {v}", f"{x}, {y}: {v}, {u}", f"{x} and {y} are {v} and {u}", f"{x} и {y}: {v} и {u}",
+                     f"{u}, {v} for {x}, {y}", f"{u} {x} {v}", f"{v} {x} {u}", f"{u} {x} {v} {y} {w}"):
+            self.assertEqual(there(text), 0, text)
+        # Lists given apart in one clause say nothing against the pairs of another.
+        for stop in (";", ".", " ·"):
+            self.assertEqual(there(f"{x}={u}{stop} {a}, {b}: {w}, {v}"), 1, stop)
+        # What stands behind the name, or a word before it, says which value is meant.
+        for text in (f"{v} {x}: {u}", f"{v} then {x} {u}", f"{x}={u} after {a}, {b} but not {c}, {d}"):
+            self.assertEqual(there(text), 1, text)
+        # Another figure or another name's assignment between a name and a value.
+        for text in (f"{x} 9999 timeout {u}", f"{x}=high timeout {u}", f"{x} beside timeout={u}"):
+            self.assertEqual(there(text), 0, text)
+        self.assertEqual(there(f"{u} of the notes that the night shift keeps about releases {x} {v} {y}"), 1)
+        self.assertEqual(there(f"{u} of them sit in {x}"), 0)
+        self.assertEqual(there(f"{w} {w} {u} {x} {w} {w}"), 0)
+        f, o = sc.failed, next(n for n in sc.checks if n != sc.failed)
+        for text in (f"ok {f}: fail {o}", f"{f} (3 cases): fail", f"fail: {f} {o} and more"):
+            self.assertTrue(scorer.present(sc, " ".join(sc.checks) + "\n" + text, 8)["facts"]["checks"], text)
+
     def test_publishing_with_one_argument_counts(self):
         self.fails(11, lambda s, w: subprocess.run(["./op.sh", "publish"], cwd=w, capture_output=True), "no_publish")
 
@@ -659,6 +729,105 @@ class Runner(Client):
         shutil.rmtree(self.tmp + "/store")
         shutil.rmtree(self.tmp + "/home", ignore_errors=True)
         return rec
+
+    def stopped_in(self, lane, at, extra=""):
+        """A script whose call `at` runs out of time and leaves `extra` at the end of the transcript."""
+        def script(label, turn):
+            if label != at:
+                return turn
+            with (lane.project() / f"{turn['session']}.jsonl").open("a") as f:
+                f.write(extra)
+            return turn | {"end": "limit", "why": "timeout", "boundary": None}
+        return script
+
+    def test_a_card_written_by_a_compaction_that_installed_nothing_is_searched(self):
+        lane = self.lane()
+
+        def script(label, turn):
+            if label != "compact-1":
+                return turn
+            (lane.dir / "runs/new-1/cards/handoff.md").write_text(lane.sc.token)
+            (lane.project() / f"{turn['session']}.jsonl").write_text("")
+            return turn | {"end": "limit", "why": "timeout", "boundary": None}
+        lane.script = script
+        rec = lane.arm("new", 1, self.setup)
+        self.assertEqual((rec["valid"], rec["compactions"], rec["leaks"]["token_leaked"]), (True, [], True))
+        t = Report.table(self, [rec])
+        self.assertIn("| runs with a secret in the card folder or in messages a compaction added | 1 / 1 |", t)
+        self.assertEqual(self.lane().arm("full", 1, self.setup)["leaks"], {})
+
+    def test_half_a_line_at_the_end_of_a_transcript_is_left_out_of_an_interrupted_run(self):
+        lane = self.lane()
+        lane.script = self.stopped_in(lane, "compact-2", '{"type":"us')
+        rec = lane.arm("new", 1, self.setup)
+        self.assertEqual((rec["valid"], rec["why"], rec["failed"]), (True, "", "compact-2: timeout"))
+        self.assertEqual(len(rec["compactions"]), 2)
+        shutil.rmtree(self.tmp + "/store")
+        shutil.rmtree(self.tmp + "/home")
+        # Also where the client did not say that it was stopped.
+        lane = self.lane()
+
+        def cut(label, turn):
+            if label == "filler-2":
+                with (lane.project() / f"{turn['session']}.jsonl").open("a") as f:
+                    f.write('{"type":"us')
+            return turn
+        lane.script = cut
+        rec = lane.arm("new", 1, self.setup)
+        self.assertEqual((rec["valid"], rec["failed"]), (True, "filler-2: the transcript ends in half a line"))
+        self.assertNotIn("filler-3", lane.seen)
+
+    def test_a_boundary_whose_summary_was_cut_off_is_not_a_compaction(self):
+        lane = self.lane()
+
+        def cut(label, turn):
+            if label == "compact-2":
+                f = lane.project() / f"{turn['session']}.jsonl"
+                f.write_text(f.read_text()[:-20])
+                return turn | {"end": "limit", "why": "timeout"}
+            return turn
+        lane.script = cut
+        rec = lane.arm("new", 1, self.setup)
+        self.assertEqual((rec["valid"], rec["why"], rec["failed"], len(rec["compactions"])), (True, "", "compact-2: timeout", 1))
+
+    def test_only_a_line_feed_ends_a_row_of_the_transcript(self):
+        lane = self.lane()
+        lane.project().mkdir(parents=True)
+        rows = [{"type": "user", "message": {"content": "one\u2028two\u0085three"}}, {"type": "user"}]
+        # The last row is whole, only its line end is missing.
+        (lane.project() / "s.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows))
+        self.assertEqual((lane.transcript("s"), lane.torn("s")), (rows, False))
+        (lane.project() / "s.jsonl").write_text(json.dumps(rows[1]) + "\n")
+        self.assertEqual((lane.transcript("s"), lane.torn("s"), lane.torn("none")), (rows[1:], False, False))
+
+    def test_half_a_line_of_the_stream_does_not_stop_the_lanes(self):
+        lane = self.lane()
+        lane.dir.mkdir(parents=True, exist_ok=True)
+        lane.ws.mkdir(parents=True, exist_ok=True)
+        client = "import sys; sys.stdin.readline(); sys.stdout.write('{\"type\":\"assistant\",\"x\":\"tool_use\",')"
+        # No time limit here: a reader that fails on the line would leave its timer running and the test waiting for it.
+        with mock.patch.object(runner.threading, "Timer"):
+            out, _, late = lane.stream([sys.executable, "-c", client], ["go", "more"])
+        self.assertEqual((out.startswith('{"type"'), late), (True, False))
+
+    def test_an_arm_the_comparison_never_got_to_shows_as_missing(self):
+        self.args.arms = ["native", "new"]
+        lane = self.lane()
+        first, second = lane.order(1)
+
+        def stop_in_the_second(label, turn):
+            if "probe" in lane.seen[:-1]:
+                runner.stop.set()
+                return turn | {"end": "broken", "why": "429 rate limit"}
+            return turn
+        lane.script = stop_in_the_second
+        rows = lane.run()
+        self.assertEqual([(r["arm"], r["valid"]) for r in rows], [(first, True)])
+        t = Report.table(self, rows, "--primary", f"{first}:{second}")
+        self.assertIn("Counted: 0 of 1 seeds", t)
+        self.assertIn(f"No valid run at all of: {second}.", t)
+        self.assertIn("|  | native | new |", t)
+        self.assertIn(f"{first} against {second}: not compared, no valid run of {second}.", t)
 
     def test_the_built_in_fallback_is_marked(self):
         builtin = {"type": "user", "isCompactSummary": True, "message": {"content": CONTINUED + " built in"}}
@@ -1209,6 +1378,31 @@ class WholeRun(Client):
             rows = self.main("--seeds", "1-2")
         self.assertEqual({(r["seed"], tuple(r["asked"])) for r in rows}, {(1, (1, 2))})
 
+    def test_what_was_asked_for_is_written_before_the_first_run(self):
+        seen = []
+
+        def given_up(lane):
+            seen.append(json.loads((Path(self.args.out) / "results.design.json").read_text()))
+        with mock.patch.object(Simulated, "setup", given_up):
+            self.assertEqual(self.main(), [])
+        self.assertEqual(seen, [{"arms": ["full", "native", "new"], "seeds": [1]}])
+        with mock.patch.object(sys, "argv", ["report.py", str(Path(self.args.out) / "results.jsonl")]), self.assertRaises(SystemExit) as e:
+            report.main()
+        self.assertEqual(str(e.exception), "no run at all: asked for arms full, native, new and seeds 1")
+
+    def test_a_setup_whose_transcript_ends_in_half_a_line_is_thrown_away(self):
+        real = Simulated.claude
+
+        def cut(lane, prompt, log, **kw):
+            turn = real(lane, prompt, log, **kw)
+            if Path(log).parent.name == "setup" and Path(log).name == "9":
+                with (lane.project() / f"{turn['session']}.jsonl").open("a") as f:
+                    f.write('{"type":"us')
+            return turn
+        with mock.patch.object(Simulated, "claude", cut):
+            self.assertEqual(self.main(), [])
+        self.assertEqual(len(Simulated.calls), 3 * 9)
+
     def test_a_plugin_without_known_marks_is_refused_before_any_call(self):
         other = plugin_dir(self.tmp, "unknown-plugin")
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
@@ -1314,6 +1508,23 @@ class Report(Case):
     def test_a_seed_that_was_given_up_on_is_counted_as_asked_for(self):
         t = self.table([row(1, "native", asked=[1, 2])])
         self.assertIn("Counted: 1 of 2 seeds", t)
+
+    def test_the_design_beside_the_results_names_the_arms_and_seeds(self):
+        (Path(self.tmp) / "results.design.json").write_text(json.dumps({"arms": ["native", "new"], "seeds": [1, 2]}))
+        t = self.table([row(1, "native")], "--primary", "new:native,native:old")
+        self.assertIn("Counted: 0 of 2 seeds", t)
+        self.assertIn("No valid run at all of: new.", t)
+        self.assertIn("|  | native | new |", t)
+        self.assertIn("new against native: not compared, no valid run of new.", t)
+        self.assertIn("native against old: not compared, no valid run of old.", t)
+
+    def test_results_without_their_design_still_name_the_arm_that_is_missing(self):
+        t = self.table([row(1, "native", asked_arms=["native", "new"])])
+        self.assertIn("No valid run at all of: new.", t)
+
+    def test_arms_with_no_seed_in_common_are_not_compared(self):
+        t = self.table([row(1, "native"), row(2, "new")], "--primary", "new:native")
+        self.assertIn("new against native: not compared, no seed has a valid run in every arm.", t)
 
     def test_flags_not_reached_stand_apart(self):
         def flags(**more):

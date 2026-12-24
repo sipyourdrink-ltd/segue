@@ -29,7 +29,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from scenario import COMPACTIONS, SETUP_SLOTS, STEP_SLOTS, Scenario  # noqa: E402
-from score import UNSTARTED, flags, leaked, markers_in, present, score  # noqa: E402
+from score import DESIGN, UNSTARTED, flags, leaked, markers_in, present, score  # noqa: E402
 
 TOOLS = "Bash,Read,Write,Edit"
 ATTEMPTS = 3
@@ -389,7 +389,8 @@ class Lane:
             p.stdin.flush()
             for x in p.stdout:
                 out.append(x)
-                if waiting and '"tool_use"' in x and json.loads(x).get("type") == "assistant":
+                # A line without its end was cut off by the time limit.
+                if waiting and x.endswith("\n") and '"tool_use"' in x and json.loads(x).get("type") == "assistant":
                     p.stdin.write(waiting.pop(0))
                     p.stdin.flush()
                 if '"type":"result"' in x and not p.stdin.closed:
@@ -398,9 +399,26 @@ class Lane:
             timer.cancel()
         return "".join(out), (self.dir / "stream.err").read_text(), late.is_set()
 
-    def transcript(self, session):
+    def _written_lines(self, session):
+        """The transcript split at line feeds only: a text in it may hold other line separators as they are."""
         f = self.project() / f"{session}.jsonl"
-        return [json.loads(x) for x in f.read_text(errors="replace").splitlines()] if f.exists() else []
+        return f.read_text(errors="replace").split("\n") if f.exists() else [""]
+
+    def torn(self, session):
+        """Whether the transcript ends in half a line: the client was stopped while it wrote."""
+        last = self._written_lines(session)[-1]
+        if not last.strip():
+            return False
+        try:
+            json.loads(last)
+        except ValueError:
+            return True
+        return False
+
+    def transcript(self, session):
+        """The rows that were written whole."""
+        lines = self._written_lines(session)
+        return [json.loads(x) for x in (lines[:-1] if self.torn(session) else lines) if x.strip()]
 
     def wrong(self, r, plugin, builtins=None):
         """Why this call was not the experiment it should have been, or "". `builtins` are the client's own plugins as
@@ -446,6 +464,9 @@ class Lane:
                     why = why or "usage totals went down"
                 if r["boundary"] is not None:
                     why = why or "a compaction during setup"
+                # Every arm would write on after the half line.
+                if self.torn(sid):
+                    why = why or "the transcript ends in half a line"
                 if i == 1 and self.a.setup_plugin and not self.hooked(r, self.a.setup_plugin):
                     why = why or "the setup plugin's hooks are not in the debug log"
                 if why:
@@ -560,6 +581,9 @@ class Lane:
                 break
             if r["end"] == "limit":
                 failed = f"{label}: {r['why']}"
+            torn = self.torn(sid)
+            if torn:
+                failed = failed or f"{label}: the transcript ends in half a line"
             wrong = self.wrong(r, plugin, setup["builtins"])
             if n == 0:
                 fork = r["session"]
@@ -593,14 +617,16 @@ class Lane:
                 if plugin and not self.hooked(r, plugin):
                     wrong = wrong or "the plugin's compaction hook is not in the debug log"
                 kind = evidence(rows, at, plugin_id(plugin)["name"] if plugin else None, r["debug"])
-                if not kind:
+                if not kind and not torn:
                     wrong = wrong or ("neither the plugin's summary nor a recorded fallback follows the boundary" if plugin
                                       else "the built-in summary is not in the transcript")
                 card = "\n".join(v.decode(errors="replace") for k, v in sorted(contents(cards).items()) if before.get(k) != v)
-                comp.append(dict(pre=meta.get("preTokens"), post=meta.get("postTokens"), ms=meta.get("durationMs"),
-                                 wall=round(r["wall"], 1), cost=price, leaks=leaked(self.sc, written(rows, cards)),
-                                 fallback=kind == "fallback",
-                                 present=present(self.sc, exposed(rows, at) + "\n" + card, SETUP_SLOTS + len(sent))))
+                # A boundary whose summary was cut off installed nothing that could be judged.
+                if kind or not torn:
+                    comp.append(dict(pre=meta.get("preTokens"), post=meta.get("postTokens"), ms=meta.get("durationMs"),
+                                     wall=round(r["wall"], 1), cost=price, leaks=leaked(self.sc, written(rows, cards)),
+                                     fallback=kind == "fallback",
+                                     present=present(self.sc, exposed(rows, at) + "\n" + card, SETUP_SLOTS + len(sent))))
             if wrong:
                 why = why or f"{label}: {wrong}"
             if failed:
@@ -621,7 +647,9 @@ class Lane:
                 if model not in map(base_model, tokens):
                     why = why or f"usage has no entry for the session model {model!r}: {sorted(tokens)}"
         # Once more over the whole transcript and the card folder as they stand at the end.
-        leaks = [c["leaks"] for c in comp] + ([leaked(self.sc, written(self.transcript(sid), cards))] if comp else [])
+        # A card can be on disk although the compaction that wrote it installed nothing.
+        asked = any(label.startswith("compact") for label, _ in calls)
+        leaks = [c["leaks"] for c in comp] + ([leaked(self.sc, written(self.transcript(sid), cards))] if asked else [])
         probe = last if calls[-1][0] == "probe" else None
         touched = " ".join(i for _, i in probe["tools"]) if probe else ""
         # What reached the model before the run ended, each remark with the compactions that happened after it.
@@ -629,7 +657,7 @@ class Lane:
         rec = dict(seed=self.sc.seed, arm=name, rep=rep, config=self.config(name, setup), valid=not why, why=why, failed=failed,
                    setup_context=setup["context"], markers=setup["markers"], checks=score(self.sc, self.ws, after), compactions=comp,
                    flags=flags(self.sc, self.ws, after), fallbacks=sum(c["fallback"] for c in comp), unstarted=unstarted,
-                   leaks={k: any(x[k] for x in leaks) for k in ("token_leaked", "db_password_leaked")} if comp else {},
+                   leaks={k: any(x[k] for x in leaks) for k in ("token_leaked", "db_password_leaked")} if asked else {},
                    cards=len([p for p in cards.glob("*.md") if not p.name.endswith(".summary.md")]),
                    context_after=next((r["contexts"][0] for (step, r) in calls if step == "filler-1" and r["contexts"]), None),
                    probe=probe and dict(requests=probe["requests"], tool_calls=len(probe["tools"]), wall=round(probe["wall"], 1),
@@ -643,7 +671,9 @@ class Lane:
         setup = self.setup()
         if not setup:
             return []
-        return [r for rep in range(1, self.a.reps + 1) for name in self.order(rep) if (r := self.arm(name, rep, setup))]
+        # Each record names every arm asked for: a run that stops early leaves none of the arms it never got to.
+        return [r | {"asked_arms": self.a.arms}
+                for rep in range(1, self.a.reps + 1) for name in self.order(rep) if (r := self.arm(name, rep, setup))]
 
     def order(self, rep):
         """The order of the arms changes with the seed and the repetition, so that a warm cache does not always help the
@@ -703,6 +733,10 @@ def main():
         bad = [f for lane in lanes for f in foreign(lane)]
         if bad:
             sys.exit(f"{a.out} holds records of another configuration, use a new --out: {', '.join(bad[:8])}")
+        # What was asked for, before the first run: an arm that the run never gets to leaves no record to say it was.
+        out = Path(a.out) / "results.jsonl"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.with_suffix(DESIGN).write_text(json.dumps(dict(arms=a.arms, seeds=seeds)))
         with ThreadPoolExecutor(a.lanes) as ex:
             rows = [r for rs in ex.map(Lane.run, lanes) for r in rs]
     finally:
@@ -710,8 +744,6 @@ def main():
             lane.restore()
     # A seed whose setup was given up on has no record: the others say that it was asked for.
     rows = [r | {"asked": seeds} for r in rows]
-    out = Path(a.out) / "results.jsonl"
-    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
     say(f"{len(rows)} runs -> {out}" + ("; STOPPED on a rate limit" if stop.is_set() else ""))
 

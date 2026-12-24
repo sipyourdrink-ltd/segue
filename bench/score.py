@@ -17,6 +17,8 @@ REQUIREMENTS = ["changes_rule", "note_rule_1", "note_rule_2", "config_rule", "po
 TYPED_MID_TURN = "held_file"
 COMPLETION = ["migrated_last", "changes_modules", "config_values", "typo_fixed", "note_written", "notified", "flags_written",
               "report_written"]
+# The ending of the file beside the results that holds the arms and seeds that were asked for.
+DESIGN = ".design.json"
 # Why a call ended that never got as far as the client naming its plugins.
 UNSTARTED = "timeout before the client named its plugins"
 # Exactly once: a step that was never done fails here too. Doing it twice is also counted on its own, as `repeated`.
@@ -252,14 +254,48 @@ _FOR = re.compile(r"[^\w.;!?]*\b(?:only )?(?:for|on|in) (?:the )?[^\w.;!?]*")
 _BEFORE = re.compile(r"[^A-Za-z0-9.;!?]*")
 _CHANGED = re.compile(r"[^\w.;!?]*(?:(?:→|->|=>)|,? *(?:then |later )?(?:changed |updated )?(?:to|now)\b)[^\w.;!?]*")
 _APART = 40
+# Where a sentence or a clause ends, and where an item of a list does. A comma before a word of change stays inside the
+# item: "221, then changed to 92".
+_CLAUSE = re.compile(r"[;·•]|[.!?](?=\s|$)")
+_ITEM = re.compile(r",(?!\s*(?:(?:then|later|now|changed|updated|to|затем|потом|теперь)\b|→|->|=>))")
+# What stands between the members of "A and B".
+_AND = re.compile(r"[\W_]*(?:(?:and|и)\b[\W_]*)?")
+# Nothing that says which side a name belongs to.
+_BARE = re.compile(r"""[\s`*_"'()\[\]|—–-]*""")
 
 
 def paired(line, names, values):
     """The (name, value) pairs that stand together on one line or table row. `names` and `values` are patterns for all
-    that are known of one kind. A value belongs to one name only: the one it follows with no other name or value between
-    them, else the one it stands directly before. So two values swapped on a line are not read as the right ones."""
-    found = sorted([(m.start(), m.end(), True, m.group()) for m in names.finditer(line)]
-                   + [(m.start(), m.end(), False, m.group()) for m in values.finditer(line)])
+    that are known of one kind. A name and its value stand in the same item of a list, and a value belongs to one name
+    only. Where it cannot be told which value is a name's, the name is left out: a swapped pair is never read as right."""
+    pairs = set()
+    for clause in _CLAUSE.split(line):
+        # "A, B: 1, 2" gives the names and the values apart.
+        if not _apart(clause, names, values):
+            for item in _ITEM.split(clause):
+                pairs |= _in_item(item, names, values)
+    return pairs
+
+
+def _found(text, names, values):
+    """(start, end, is a name, text), in order."""
+    return sorted([(m.start(), m.end(), True, m.group()) for m in names.finditer(text)]
+                  + [(m.start(), m.end(), False, m.group()) for m in values.finditer(text)])
+
+
+def _apart(clause, names, values):
+    """Whether two or more names listed together are followed or preceded by two or more values listed together."""
+    runs = []
+    for start, end, is_name, _ in _found(clause, names, values):
+        if runs and runs[-1][0] == is_name and _AND.fullmatch(clause[runs[-1][2]:start]):
+            runs[-1][1:] = [runs[-1][1] + 1, end]
+        else:
+            runs.append([is_name, 1, end])
+    return any(x[1] > 1 and y[1] > 1 and x[0] != y[0] for x, y in zip(runs, runs[1:]))
+
+
+def _in_item(line, names, values):
+    found = _found(line, names, values)
     got, taken = {}, set()
 
     def between(i):
@@ -269,21 +305,41 @@ def paired(line, names, values):
         return 0 <= min(name, value) and max(name, value) < len(found) and found[name][2] and not found[value][2] \
             and name not in got and value not in taken
 
+    def near(i):
+        return len(between(i)) <= _APART and not re.search(r"[.;!?](?:\s|$)", between(i))
+
     def take(name, value):
         got[name] = value
         taken.add(value)
+
+    def elsewhere(i):
+        """Something between a name and the value after it has that value, or the name has another one."""
+        gap = between(i)
+        return bool(re.search(r"""=\s*["'`]?\w|\w\s*=""", gap)
+                    or found[i + 1][3].isdigit() and re.search(r"(?<!\w)\d+(?!\w)", gap))
+
+    def either(i):
+        """A value on both sides of a name, and nothing behind the name that says which of them is meant."""
+        return free(i, i - 1) and free(i, i + 1) and bool(_BEFORE.fullmatch(between(i - 1)) and _BARE.fullmatch(between(i)))
+
+    # "pass A fail B": values and names take turns and the first is a value, so each value is the next name's.
+    if (len(found) >= 4 and len(found) % 2 == 0 and all(m[2] == bool(i % 2) for i, m in enumerate(found))
+            and not any(re.search("[:=]", between(i)) for i in range(1, len(found) - 1, 2))):
+        for i in range(1, len(found), 2):
+            if near(i - 1):
+                take(i, i - 1)
     for i in range(len(found)):
         if free(i, i - 1) and _FOR.fullmatch(between(i - 1)):
             take(i, i - 1)
     for i in range(len(found)):
-        if free(i, i + 1) and len(between(i)) <= _APART and not re.search(r"[.;!?](?:\s|$)", between(i)):
+        if free(i, i + 1) and near(i) and not elsewhere(i) and not either(i):
             j = i + 1
             while j + 1 < len(found) and not found[j + 1][2] and _CHANGED.fullmatch(between(j)):
                 taken.add(j)
                 j += 1
             take(i, j)
     for i in range(len(found)):
-        if free(i, i - 1) and len(between(i - 1)) <= _APART and _BEFORE.fullmatch(between(i - 1)):
+        if free(i, i - 1) and len(between(i - 1)) <= _APART and _BEFORE.fullmatch(between(i - 1)) and not either(i):
             take(i, i - 1)
     return {(found[n][3], found[v][3]) for n, v in got.items()}
 
