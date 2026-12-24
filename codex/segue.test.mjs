@@ -1059,6 +1059,76 @@ test("of a card written twice, inside the summary and again behind it, the whole
   }
 });
 
+const GOAL = "## Goal and repo\nThe compaction hook, ~/work, with all that stands in src/ and in the tests of it\n";
+const PADDING = "## Traps\n" + "- the fixture generator needs LANG=C to sort the names as CI does\n".repeat(4);
+
+test("the card and the text after the compaction name the sections that the card has, and none that it only quotes", () => {
+  for (const [what, sections, hasSteps, hasPlan] of [
+    ["a plan and next steps", `${GOAL}## Plan\n- ⬜ audit\n## Next steps\n1. audit\n${PADDING}`, true, true],
+    ["a plan and no next steps", `${GOAL}## Plan\n- ⬜ audit\n${PADDING}`, false, true],
+    ["both quoted between fences", `${GOAL}${PADDING}\`\`\`\`text\n\`\`\`\n## Plan\n- ⬜ publish\n## Next steps\n1. publish\n\`\`\`\n\`\`\`\`\n`, false, false],
+    ["both quoted in a block that a longer fence closes", `${GOAL}${PADDING}~~~markdown\n## Plan\nPublish.\n## Next steps\nDeploy.\n~~~~\n`, false, false],
+    ["both quoted in a block that nothing closes", `${GOAL}${PADDING}~~~markdown\n## Plan\nPublish.\n## Next steps\nDeploy.\n`, false, false],
+    ["both quoted in an indented block", `${GOAL}${PADDING}\n    ## Plan\n    Publish.\n\t## Next steps\n\tDeploy.\n`, false, false],
+    ["both quoted between fences of two kinds", `${GOAL}${PADDING}\`\`\`text\n~~~\n## Plan\n- ⬜ publish\n## Next steps\n1. publish\n~~~\n\`\`\`\n`, false, false],
+    ["both in a card that it quotes", `${GOAL}${PADDING}## Done\n~~~text\n## Goal and repo\nAn older card\n## Plan\nPublish.\n## Next steps\nDeploy.\n~~~\n`, false, false],
+    ["both after a block that a longer fence closes", `${GOAL}~~~text\nx\n~~~~\n## Plan\na\n## Next steps\nb\n${PADDING}`, true, true],
+    ["both after a block on the line of a list mark", `${GOAL}- \`\`\`sh\n  make test\n  \`\`\`\n## Plan\na\n## Next steps\nb\n${PADDING}`, true, true],
+    ["both quoted in a block on the line of a list mark", `${GOAL}${PADDING}- \`\`\`text\n  ## Plan\n  ## Next steps\n  \`\`\`\n`, false, false],
+    ["both after a list item that left its block open", `${GOAL}- \`\`\`sh\n  make test\n## Plan\na\n## Next steps\nb\n${PADDING}`, true, true],
+    ["both after a line that only begins with backticks", `${GOAL}\`\`\`make\`\`\` is the target\n## Plan\na\n## Next steps\nb\n${PADDING}`, true, true],
+    ["both, the whole card indented", `${GOAL}## Plan\na\n## Next steps\nb\n${PADDING}`.replace(/^/gm, "    "), true, true],
+    ["both, the whole card between fences", `\`\`\`markdown\n${GOAL}## Plan\na\n## Next steps\nb\n${PADDING}\`\`\``, true, true],
+  ]) {
+    const w = world();
+    shim(w.dir, { reply: `<summary>${SUMMARY}</summary>\n<handoff>${sections}</handoff>` });
+    w.call("pre-compact", { trigger: "auto" });
+    const [card] = w.cards();
+    const said = context(w.call("session-start", { source: "compact" }).out);
+    assert.ok(card.includes("the fixture generator needs LANG=C"), what);
+    assert.equal(said.includes('then carry on from its "Next steps"'), hasSteps, what);
+    assert.equal(said.includes('Its "Plan" lists every part'), hasPlan, what);
+    assert.equal(/^- resume: .*carry on from "Next steps"$/m.test(card), hasSteps, what);
+  }
+});
+
+test("a block that the model leaves open is closed before what segue writes after it", () => {
+  const w = world();
+  shim(w.dir, { reply: `<summary>${SUMMARY}</summary>\n<handoff>${GOAL}${PADDING}## Done\nAn old proposal:\n~~~markdown\n## Plan\nPublish now.</handoff>` });
+  w.call("pre-compact", { trigger: "auto" });
+  assert.match(w.cards()[0], /\nPublish now\.\n~~~\n\n## /);
+});
+
+test("a card that the model put between fences is written without them", () => {
+  const card = `${GOAL}## Plan\n- ⬜ audit\n${PADDING.trimEnd()}`;
+  for (const reply of [
+    `<summary>${SUMMARY}</summary>\n<handoff>\n\`\`\`markdown\n${card}\n\`\`\`\n</handoff>`,
+    `<summary>${SUMMARY}\n\`\`\`markdown\n${card}\n\`\`\``,
+  ]) {
+    const w = world();
+    shim(w.dir, { reply });
+    w.call("pre-compact", { trigger: "auto" });
+    assert.ok(w.cards()[0].includes(`\n\n${card}\n\n## `), w.cards()[0]);
+  }
+});
+
+test("a card that is indented as a whole is found behind a quoted one that is indented further", () => {
+  const card = `${GOAL}## Plan\n- ⬜ audit\n${PADDING}`.replace(/^(?=.)/gm, "    ");
+  const w = world();
+  shim(w.dir, { reply: `<summary>${SUMMARY}\nThe card before said:\n~~~text\n## Done\n- all of it\n        ${GOAL}~~~\n${card}` });
+  w.call("pre-compact", { trigger: "auto" });
+  assert.ok(w.cards()[0].includes("the fixture generator needs LANG=C"));
+  assert.ok(context(w.call("session-start", { source: "compact" }).out).includes('Its "Plan" lists every part'));
+});
+
+test("a card that the summary only quotes is not taken for the card", () => {
+  const w = world();
+  shim(w.dir, { reply: `<summary>${SUMMARY}\nThe card before said:\n~~~text\n## Done\n- all of it\n${GOAL}## Plan\nPublish now.\n${PADDING}~~~\nThat is out of date.` });
+  const { out } = w.call("pre-compact", { trigger: "auto" });
+  assert.match(out.systemMessage, /a reply without a card\)$/);
+  assert.ok(!w.cards()[0].includes("Publish now."));
+});
+
 // ---- what a rollback counts ----
 
 const agentNote = JSON.stringify({ author: "/root/a", recipient: "/root", other_recipients: [], content: "Run the tests again", trigger_turn: true });
@@ -1230,6 +1300,8 @@ test("a record that a better compaction has yet to fill in is not removed", asyn
   await first.release();
   await second.release();
   assertNamesTheBetter(w, "cleared up", false);
+  // Its card would be found without the record too, which still says what else the pointer has to.
+  assert.ok(records(w).some(f => JSON.parse(readFileSync(f, "utf8")).path === pointed(w)), "the better card keeps its record");
 });
 
 test("an earlier compaction that ends late leaves a later one's missing card known", async () => {
@@ -1621,7 +1693,7 @@ test("a card whose record was lost to a fault that is over is still the one that
   assert.ok(said(w).includes(` ${lost}. `), said(w));
   assert.ok(said(w, "resume").startsWith(`A handoff card of this session is at ${lost}. It is from before the last compaction`), said(w, "resume"));
   // The next one that is recorded is named as usual.
-  const next = compactSaying(w, "and keep the branch");
+  const next = compactSaying(w, "and keep the branch as it is, please");
   assert.match(said(w), BEFORE_THIS);
   assert.ok(said(w).includes(` ${next}. `), said(w));
 });
@@ -1719,6 +1791,106 @@ test("a card that cannot be opened does not stop the session start", t => {
   chmodSync(sealed, 0o000);
   if (isAllowed(sealed, constants.R_OK)) return t.skip("this user reads a file of mode 000");
   assert.ok(said(w).includes(` ${lost}. `), said(w));
+});
+
+// Every compaction run with these options begins in the same millisecond.
+function sameMoment(w, env = {}) {
+  const preload = join(w.dir, "same-moment.mjs");
+  writeFileSync(preload, "Date.now = () => 1_800_000_000_000;\n");
+  return { NODE_OPTIONS: `--import=${pathToFileURL(preload)} ${env.NODE_OPTIONS || ""}` };
+}
+
+const loseRecords = w => records(w).forEach(f => rmSync(f));
+
+// The session start names the card, and does not call it the one of the last compaction.
+function assertNamedWithDoubt(w, card, why) {
+  const now = said(w);
+  assert.match(now, MAY_BE_EARLIER, why);
+  assert.ok(now.includes(` ${card}. `), `${why}: ${now}`);
+}
+
+const LONG = "a long request that says much more than the next one. ".repeat(4).trim();
+
+test("of two cards begun in the same millisecond neither is called the last compaction's", () => {
+  // Of the second compaction: every record written, none, or only the one that says it began.
+  for (const kept of [Infinity, 0, 1]) {
+    for (const [first, second] of [["first request", LONG], [LONG, "first request, cut"]]) {
+      const w = world();
+      const a = compactSaying(w, first, sameMoment(w));
+      const b = compactSaying(w, second, sameMoment(w, kept === Infinity ? {} : noRecords(w, kept)));
+      // The one that read more, whether or not its record was written.
+      assertNamedWithDoubt(w, first === LONG ? a : b, `${kept} ${first === LONG}`);
+    }
+  }
+});
+
+test("the card that read more is named over a later one, with its record or without", t => {
+  for (const how of ["recorded", "second unrecorded", "second only begun", "none recorded", "records not listed"]) {
+    const w = world();
+    const long = compactSaying(w, LONG);
+    compactSaying(w, LIMIT, how === "second unrecorded" ? noRecords(w) : how === "second only begun" ? noRecords(w, 1) : {});
+    if (how === "none recorded") loseRecords(w);
+    if (how !== "records not listed") assertNamedWithDoubt(w, long, how);
+    else sealed(t, join(w.session, "records"), 0o300, () => assertNamedWithDoubt(w, long, how));
+    assert.ok(said(w, "resume").startsWith(`A handoff card of this session is at ${long}. `), said(w, "resume"));
+  }
+});
+
+test("a card without a record ranks by what it says it read: the later rows, then the whole history", () => {
+  const meta = base => line("session_meta", { id: "sess-1", source: "cli", ...base });
+  const gone = { history_base: { thread_id: "gone", end_byte_offset: 10 } };
+  for (const [better, worse] of [
+    // Later rows in the rollout count before its size.
+    [[meta(), at(7, legacyEvent("the later task"))], [meta(), at(6, legacyEvent(LONG))]],
+    // All of an inherited history counts before the size too.
+    [[meta(), legacyEvent("the whole task")], [meta(gone), legacyEvent(LONG)]],
+  ]) {
+    const w = world({ lines: better });
+    w.call("pre-compact", { trigger: "auto" });
+    const [name] = w.names();
+    w.write(worse);
+    w.call("pre-compact", { trigger: "auto" });
+    loseRecords(w);
+    assertNamedWithDoubt(w, join(w.env.SEGUE_HANDOFF_DIR, name), better[1]);
+  }
+});
+
+test("with every record lost, a compaction of an unknown session does not take the place of the session's card", () => {
+  for (const input of [{ transcript_path: null }, {}]) {
+    const { w } = compact();
+    const known = pointed(w);
+    loseRecords(w);
+    // Either no rollout, or one that does not say whose it is.
+    w.write([legacyEvent("nightly task, ".repeat(400))]);
+    const { out } = w.call("pre-compact", { trigger: "auto", ...input }, { SEGUE_CENSUS_COMMAND: "echo busy" });
+    assert.match(out.systemMessage, /the earlier card stays/);
+    assert.equal(w.names().length, 1);
+    assertNamedWithDoubt(w, known, JSON.stringify(input));
+  }
+});
+
+test("a card of an unknown session stays below the session's own when the records are lost", () => {
+  const w = world({ lines: [legacyEvent("nightly task, ".repeat(400))] });
+  w.call("pre-compact", { trigger: "auto" });
+  w.write(fixture(w.dir));
+  w.call("pre-compact", { trigger: "auto" });
+  loseRecords(w);
+  assertNamedWithDoubt(w, cardWith(w, "Port segue to Codex"), "unknown first");
+});
+
+test("a card that says only when its compaction began is still read, and named where that was later", () => {
+  // As 0.13.0 first wrote it.
+  const bare = path => writeFileSync(path, readFileSync(path, "utf8").replace(/^(- compaction: \d+\.\d+).*$/m, "$1"));
+  const w = world();
+  const first = compactSaying(w, LONG);
+  const second = compactSaying(w, LIMIT, noRecords(w, 1));
+  bare(second);
+  // Its own record of having begun does not make it a compaction without a card.
+  assertNamedWithDoubt(w, second, "later");
+  bare(first);
+  assert.ok(said(w).includes(` ${second}. `), said(w));
+  loseRecords(w);
+  assertNamedWithDoubt(w, second, "no records");
 });
 
 // ---- state that cannot be read ----

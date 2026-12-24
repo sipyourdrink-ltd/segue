@@ -856,24 +856,78 @@ async function complete(s, prompt) {
 // first line then ends the summary. The same shape as in hooks/register.ts.
 const HEADINGS = ["Goal and repo", "Done", "Results", "In flight", "Plan", "Next steps", "Only the user", "Read first", "Traps"];
 const CARD_START = new RegExp(`^[ \\t]*(?:<handoff>[ \\t]*$|(?:<handoff>[ \\t]*)?## (?:${HEADINGS.join("|")})\\b)`, "m");
-const hasSection = (card, heading) => new RegExp(`^[ \\t]*## ${heading}\\b`, "m").test(card);
-const sectionsIn = card => HEADINGS.filter(h => hasSection(card, h));
+function sectionsIn(card) {
+  const { own } = scan(card);
+  return HEADINGS.filter(h => new RegExp(`^[ \\t]*## ${h}\\b`, "m").test(own));
+}
+const hasSection = (card, heading) => sectionsIn(card).includes(heading);
+
+// A text as far as it says things itself, for all that asks for a heading. A code block is quoted, by the rules of
+// CommonMark: between fences, one that nothing closes running to the end, or indented by four. Its lines are blanked, so
+// that every place stays where it was. A card that is indented as a whole has that for its margin. `open` is the fence that
+// was not closed, and `at` the line that opened it.
+const FENCE = /^ {0,3}((?:(?:[-*+]|\d{1,9}[.)]) +)?)(`{3,}(?=[^`]*$)|~{3,})/;
+function scan(text) {
+  let open = "";
+  let at = 0;
+  // A fence on the line of a list mark ends with the item, where a line stands further left than the item's text.
+  let inset = 0;
+  let margin;
+  const blank = line => line.replace(/[^\r]/g, " ");
+  const own = text.split("\n").map((line, i) => {
+    const whole = line.replace(/\r$/, "");
+    if (!open) margin ??= whole.match(/^([ \t]*)(?:<handoff>[ \t]*)?## Goal and repo\b/)?.[1];
+    const said = margin && whole.startsWith(margin) ? whole.slice(margin.length) : whole;
+    if (open && inset && said.trim() && said.search(/[^ ]/) < inset) open = "";
+    if (open) {
+      if (new RegExp(`^ {0,3}${open[0]}{${open.length},}[ \\t]*$`).test(said.slice(inset))) open = "";
+      return blank(line);
+    }
+    const fence = said.match(FENCE);
+    if (fence) {
+      open = fence[2];
+      at = i;
+      inset = fence[1] ? fence[0].length - open.length : 0;
+      return blank(line);
+    }
+    return /^(?: {4}| {0,3}\t)/.test(said) ? blank(line) : line;
+  }).join("\n");
+  return { own, open, at };
+}
+
+// A small model also puts the whole card between fences. The one right before the card's first heading quotes nothing.
+const WRAPPER = /^[ \t]*(?:`{3,}|~{3,})[ \t]*[\w-]*[ \t]*\r?\n(?=\s*(?:<handoff>\s*)?## Goal and repo\b)/m;
+function unfenced(reply) {
+  const goal = reply.search(/^[ \t]*(?:<handoff>[ \t]*)?## Goal and repo\b/m);
+  return reply.replace(WRAPPER, (line, at) => (at < goal ? "" : line));
+}
+
+// Without the blank lines around it: the indent of the first line says how the others are to be read.
+const trimmed = text => text.replace(/^(?:[ \t\r]*\n)+/, "").trimEnd();
+
+// A block that a card leaves open would take in all that segue writes after it. A fence on the last line opens none: it is
+// the end of one around the card.
+function closedUp(card) {
+  const { open, at } = scan(card);
+  if (!open) return card;
+  return at === card.split("\n").length - 1 ? card.slice(0, Math.max(0, card.lastIndexOf("\n"))).trimEnd() : `${card}\n${open}`;
+}
 
 function handoffBlock(reply) {
   const open = reply.match(/^[ \t]*<summary>/m);
   if (!open) return "";
-  const rest = reply.slice(open.index + open[0].length);
+  const rest = unfenced(reply.slice(open.index + open[0].length));
   const close = rest.indexOf("</summary>");
-  const start = rest.search(CARD_START);
+  const start = scan(rest).own.search(CARD_START);
   const isInside = start >= 0 && (close < 0 || start < close);
   const after = isInside ? rest.slice(start) : close < 0 ? "" : rest.slice(close + "</summary>".length);
   // The card can stand there twice, inside the summary and again in its own block. The second counts, unless the reply
   // ended in the middle of it.
   const tag = after.indexOf("<handoff>");
-  const second = tag < 0 ? "" : after.slice(tag + "<handoff>".length).split("</handoff>")[0].trim();
-  const first = isInside ? (tag < 0 ? after : after.slice(0, tag)).replace(/<\/?(?:summary|handoff)>/g, "").trim() : "";
+  const second = tag < 0 ? "" : unfenced(trimmed(after.slice(tag + "<handoff>".length).split("</handoff>")[0]));
+  const first = isInside ? trimmed((tag < 0 ? after : after.slice(0, tag)).replace(/<\/?(?:summary|handoff)>/g, "")) : "";
   const isWhole = after.includes("</handoff>");
-  const card = sectionsIn(first).length >= sectionsIn(second).length + (isWhole ? 1 : 0) ? first : second;
+  const card = closedUp(sectionsIn(first).length >= sectionsIn(second).length + (isWhole ? 1 : 0) ? first : second);
   const sections = sectionsIn(card);
   return sections.includes("Goal and repo") && sections.length > 1 && card.length >= MIN_HANDOFF_CHARS ? card : "";
 }
@@ -944,6 +998,15 @@ function stamp() {
 
 const safeName = id => String(id || "unknown").replace(/[^\w.-]/g, "_").replace(/^\./, "_");
 const CARD_NAME = /^\d{4}-\d{2}-\d{2}-\d{6}-[\w.-]+\.md$/;
+
+// What a card says of its compaction: all that choosing between cards takes, so that one whose record was lost is chosen
+// as if it had it.
+const compactionLine = r => `- compaction: ${r.setBacks}.${r.read} · record ${r.name} · read ${r.bytes} bytes` +
+  (r.at ? ` up to ${r.at}` : "") + (r.isComplete ? "" : " · an earlier part is missing") +
+  (r.isUnknown ? " · the rollout names no session" : "");
+// A card of 0.13.0 as first built says only when its compaction began: it is bare.
+const COMPACTION = new RegExp("^- compaction: (\\d+)\\.(\\d+)(?: · record (\\S+) · read (\\d+) bytes(?: up to (.*?))?" +
+  "( · an earlier part is missing)?( · the rollout names no session)?)?$", "m");
 
 // Which of two records of a session's compactions is the better one, the same for every reader. What an earlier version of
 // segue left is the lowest; then a known session comes before an unknown one, then the one made after the clock was found
@@ -1037,10 +1100,12 @@ function state(s, sessionId) {
       isWarned = true;
     }
   };
-  // A compaction can write its card and then fail to write its record. The card itself says whose it is and when its
-  // compaction began, so the cards of a compaction that no record gives one can be told from the older ones.
+  // A compaction can write its card and then fail to write its record. The card itself says whose it is and what its
+  // compaction read, so it stands in for the record that would have named it.
   const unrecorded = records => {
-    const recorded = new Set(records.filter(r => r.path).map(r => `${r.setBacks}.${r.read}`));
+    const when = r => `${r.setBacks || 0}.${r.read}`;
+    const carded = records.filter(r => r.path);
+    const recorded = new Set(carded.flatMap(r => [r.path, r.name, when(r)]));
     const names = list(s.handoffDir);
     if (!names) isUnlisted = true;
     const short = `-${safeName(sessionId).slice(-8)}`;
@@ -1049,13 +1114,21 @@ function state(s, sessionId) {
       if (!isCard(path)) return [];
       let header;
       try { header = readFileSync(path, "utf8").split("\n\n")[0]; } catch (err) { unread(err); return []; }
-      const began = header.match(/^- compaction: (\d+)\.(\d+)$/m);
-      if (!began || !header.includes(` · session: ${sessionId || "unknown"} · `) || recorded.has(`${+began[1]}.${+began[2]}`)) return [];
-      return [{ path, setBacks: Number(began[1]), read: Number(began[2]) }];
+      const said = header.match(COMPACTION);
+      if (!said || !header.includes(` · session: ${sessionId || "unknown"} · `)) return [];
+      const [, setBacks, read, record, bytes, at = "", isPartly, isUnsaid] = said;
+      const r = { path, setBacks: Number(setBacks), read: Number(read), isUnrecorded: true };
+      if (recorded.has(path) || recorded.has(record ?? when(r))) return [];
+      if (!record) return [{ ...r, isBare: true, name: records.find(x => when(x) === when(r))?.name ?? name }];
+      return [{ ...r, name: record, at, bytes: Number(bytes), isComplete: !isPartly, isUnknown: Boolean(isUnsaid) }];
     });
   };
   return {
-    unrecorded,
+    // Every compaction once: by its record, or by its card where no record names one.
+    compactions(records) {
+      const cards = unrecorded(records);
+      return [...records.filter(r => r.path || !cards.some(c => c.name === r.name)), ...cards];
+    },
     // Whether the records or the cards could not be listed: then no card is known to be the last compaction's.
     isUnlisted: () => isUnlisted,
     agents() {
@@ -1078,13 +1151,19 @@ function state(s, sessionId) {
       rmSync(agentFile(id), { force: true });
     },
     records,
-    // The record of the card to name.
-    card: list => best(list.filter(r => isCard(r.path))),
+    // The card to name. A bare one cannot be compared by what it read: it counts where its compaction began later.
+    card(list) {
+      const cards = list.filter(r => isCard(r.path));
+      const top = best(cards);
+      return cards.filter(r => r.isBare && (!top || isAfter(r, top)))
+        .reduce((last, r) => (!last || isAfter(r, last) ? r : last), null) || top;
+    },
     // "" when the named card is the last compaction's; "missed" when a later one got none; "unmatched" when a compaction
     // came that may have been this session's or not.
     missed(list, card) {
-      // The two files of an earlier version do not say which came first.
-      const later = list.filter(r => r !== card && (isAfter(r, card) || (r.isLegacy && card.isLegacy)));
+      // Any that is not known to have come before it: two can begin in the same millisecond, and the two files of an
+      // earlier version do not say which came first.
+      const later = list.filter(r => r.name !== card.name && !isAfter(card, r));
       if (!later.length) return "";
       // The last of them that was this session's says whether it got a card.
       const ours = later.filter(r => !r.isUnknown || card.isUnknown);
@@ -1143,7 +1222,7 @@ async function preCompact(s, e, st) {
   // Listed before the rollout is read, so that a compaction which begins after this one is not there yet. A record read
   // later than now means that the clock went back: this compaction then counts as one step further on.
   const earlierRecords = st.records();
-  const before = [...earlierRecords, ...st.unrecorded(earlierRecords)];
+  const before = st.compactions(earlierRecords);
   const setBacks = before.reduce((most, r) => Math.max(most, r.setBacks || 0), 0);
   const isBehind = before.some(r => (r.setBacks || 0) === setBacks && r.read > began);
   record.setBacks = setBacks + (isBehind ? 1 : 0);
@@ -1163,7 +1242,7 @@ async function preCompact(s, e, st) {
   Object.assign(record, { isUnknown, isComplete: !found.missing });
   // There from here on: a compaction that came and got no card.
   st.save(record);
-  const named = st.card(earlierRecords);
+  const named = st.card(before);
   if (isUnknown && named && !named.isUnknown) {
     return { systemMessage: "segue: no handoff card (the session's rollout could not be read; the earlier card stays)" };
   }
@@ -1190,7 +1269,7 @@ async function preCompact(s, e, st) {
       : "segue (the model wrote no card) from the transcript"}: a hypothesis, not the truth\n` +
     (e.transcript_path ? `- transcript: ${e.transcript_path}\n` : "") +
     (found.isTorn ? "- ⚠️ the last line of the transcript was not whole: it was not read\n" : "") +
-    `- compaction: ${record.setBacks}.${record.read}\n` +
+    `${compactionLine(record)}\n` +
     `- resume: read this card → ${own.length ? 'read "User log" → check both' : "check it"} against the repository's actual state → ` +
     `carry on ${hasSection(handoff, "Next steps") ? 'from "Next steps"' : own.length ? "from the open requests" : "with the work it describes"}\n\n` +
     [handoff, running || unlisted, facts, log].filter(Boolean).join("\n\n") + "\n");
@@ -1249,18 +1328,15 @@ function pointer(card, censusCommand) {
 
 function sessionStart(s, e, st) {
   if (e.source !== "compact" && e.source !== "resume") return {};
-  const records = st.records();
-  const card = st.card(records);
-  // The newest card that was written after that one and that no record names.
-  const newer = st.unrecorded(records).filter(c => !card || (c.path !== card.path && isAfter(c, card)))
-    .reduce((top, c) => (!top || isAfter(c, top) ? c : top), null);
-  const path = newer?.path || card?.path;
-  if (!path) return {};
+  const compactions = st.compactions(st.records());
+  const card = st.card(compactions);
+  if (!card) return {};
+  const { path } = card;
   const older = "may be older than the conversation: where the two differ, the conversation and the machine are right.";
-  const missed = newer
-    ? records.some(r => !r.path && !r.isUnknown && isAfter(r, newer)) ? "missed" : "unmatched"
-    : st.isUnlisted() ? "unmatched" : st.missed(records, card) || (st.isReadOnly() ? "unmatched" : "");
-  const gap = newer ? "" : gapNote(card, st.earlierCard(card));
+  // A card that no record names is never certain: the state could not be kept when it was made.
+  const missed = st.missed(compactions, card) ||
+    (card.isUnrecorded || st.isUnlisted() || st.isReadOnly() ? "unmatched" : "");
+  const gap = gapNote(card, st.earlierCard(card));
   const additionalContext = e.source !== "compact"
     ? `A handoff card of this session is at ${path}. It is from before the last compaction and ${older}`
     : missed === "missed" ? `The last compaction got no handoff card. An earlier one of this session is at ${path}: it ${older}`
