@@ -132,11 +132,13 @@ def move(src, dst):
             os.replace(src, dst)
         except OSError:
             # Another file system: a copy that a signal cuts short must not stand where the whole one belongs.
-            part = Path(tempfile.mkdtemp(prefix=".part-", dir=dst.parent)) / dst.name
+            part = Path(tempfile.mkdtemp(prefix=".part-", dir=dst.parent))
             tree = src.is_dir() and not src.is_symlink()  # a link goes as a link, as a rename takes it
-            shutil.copytree(src, part, symlinks=True) if tree else shutil.copy2(src, part, follow_symlinks=False)
-            os.replace(part, dst)
-            part.parent.rmdir()
+            try:
+                shutil.copytree(src, part / dst.name, symlinks=True) if tree else shutil.copy2(src, part / dst.name, follow_symlinks=False)
+                os.replace(part / dst.name, dst)
+            finally:
+                shutil.rmtree(part, ignore_errors=True)  # nor stay beside it, where an arm could read it
             shutil.rmtree(src) if tree else src.unlink()
 
 
@@ -376,6 +378,9 @@ class Lane:
 
     def hide(self):
         """An arm has a shell: nothing finished may lie next to its workspace."""
+        # A killed process leaves its half-made copy: what it was copied from is still whole.
+        for p in self.dir.glob(".part-*"):
+            shutil.rmtree(p, ignore_errors=True)
         for name in ("setup.json", "setup", "base", "runs", "transcripts"):
             move(self.dir / name, self.kept / name)
 

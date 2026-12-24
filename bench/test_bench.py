@@ -1369,6 +1369,20 @@ class Runner(Client):
         self.assertTrue((lane.dir / "setup.json").exists())
         self.assertRegex(Path(self.args.store, "out").parent.name, "store")
 
+    def test_a_copy_left_by_a_killed_process_is_out_of_reach_of_the_next_run(self):
+        lane = self.lane()
+        runs = lane.kept / "runs"
+        (runs / "full-1").mkdir(parents=True)
+        (runs / "full-1/record.json").write_text("{}")
+        whole = state(runs)
+        # A killed process gets to remove nothing.
+        with another_file_system(lane.dir), cut("rename", runs, lane.dir / "runs", broken_disk), mock.patch.object(shutil, "rmtree"), \
+                self.assertRaises(OSError):
+            runner.move(runs, lane.dir / "runs")
+        self.assertTrue(list(lane.dir.rglob("record.json")))
+        lane.hide()
+        self.assertEqual((list(lane.dir.rglob("record.json")), state(runs)), ([], whole))
+
     def test_the_store_has_an_unguessable_name_and_is_found_again(self):
         a, b = runner.kept_folder(self.args), runner.kept_folder(self.args)
         self.assertEqual(a, b)
@@ -1457,15 +1471,17 @@ def cut(point, src, dst, how):
             how()
         replace(a, b)
 
-    def removal(path, *a, **kw):
-        if Path(path) != src:
-            return (unlink if isinstance(path, Path) else rmtree)(path, *a, **kw)
-        seen.append(state(dst))
-        if src.is_dir():
-            unlink(next(p for p in src.rglob("*") if p.is_file()))
-        how()
+    def removal(real):
+        def remove(path, *a, **kw):
+            if Path(path) != src:
+                return real(path, *a, **kw)
+            seen.append(state(dst))
+            if src.is_dir():
+                unlink(next(p for p in src.rglob("*") if p.is_file()))
+            how()
+        return remove
     patches = {"copy": [(shutil, "copyfile", part_way)], "rename": [(os, "replace", last_step)],
-               "removal": [(shutil, "rmtree", removal), (Path, "unlink", lambda path, *a, **kw: removal(path, *a, **kw))]}
+               "removal": [(shutil, "rmtree", removal(rmtree)), (Path, "unlink", removal(unlink))]}
     with contextlib.ExitStack() as stack:
         for patch in patches[point]:
             stack.enter_context(mock.patch.object(*patch))
@@ -1558,15 +1574,30 @@ class Moved(Case):
                     shutil.rmtree(self.there)
                     self.there.mkdir()
 
+    def test_a_move_that_fails_leaves_no_copy_beside_the_target(self):
+        def interrupted():
+            raise KeyboardInterrupt
+        for make in (self.folder, self.file):
+            for point, how, error in (("copy", broken_disk, OSError), ("rename", broken_disk, OSError), ("copy", interrupted, KeyboardInterrupt)):
+                case = f"{make.__name__}, {point}, {how.__name__}"
+                src = make()
+                dst, whole = self.there / src.name, state(src)
+                with another_file_system(self.there), cut(point, src, dst, how) as seen, self.assertRaises(error, msg=case):
+                    runner.move(src, dst)
+                self.assertTrue(seen, case)
+                self.assertEqual((os.listdir(self.there), state(src)), ([], whole), case)
+                shutil.rmtree(self.here)
+                self.here.mkdir()
+
     def test_a_part_folder_left_by_a_cut_move_is_not_counted_as_a_run(self):
         out = self.there
         (out / "results.design.json").write_text(json.dumps({"arms": ["native"], "seeds": [1, 2]}))
         (out / "s01/runs/native-1").mkdir(parents=True)
         (out / "s01/runs/native-1/record.json").write_text("{}")
         (out / "s01/setup.json").write_text(json.dumps({"session": "s", "config": {}}))
-        # One run on its way into the folder of runs, and a folder of runs on its way into a seed, both cut with the copy whole.
+        # One run on its way into the folder of runs, and a folder of runs on its way into a seed, both killed with the copy whole.
         for src, dst in ((self.folder("new-1", "."), out / "s01/runs/new-1"), (self.folder(), out / "s02/runs")):
-            with another_file_system(out), cut("rename", src, dst, broken_disk), self.assertRaises(OSError):
+            with another_file_system(out), cut("rename", src, dst, broken_disk), mock.patch.object(shutil, "rmtree"), self.assertRaises(OSError):
                 runner.move(src, dst)
         self.assertEqual(len(list(out.rglob("record.json"))), 3)
         with mock.patch.object(sys, "argv", ["report.py", str(out / "results.jsonl")]), self.assertRaises(SystemExit) as e:
@@ -1679,11 +1710,23 @@ class WholeRun(Client):
             restored.set()
             real(lane)
 
+        def is_in(name):  # the main thread, in a function of that name
+            frame = sys._current_frames().get(main)
+            while frame and frame.f_code.co_name != name:
+                frame = frame.f_back
+            return bool(frame)
+
+        def until(name):
+            end = time.monotonic() + 60
+            while not is_in(name) and time.monotonic() < end:
+                time.sleep(0.01)
+
         def twice(lane, *a, **kw):
+            # The run waits for this call: at first for its result, and after the signal for its thread.
+            until("result_iterator")
             signal.pthread_kill(main, signal.SIGTERM)
             runner.halted.wait(60)
-            # Long enough for the run to get to where it waits for this call.
-            time.sleep(0.3)
+            until("shutdown")
             signal.pthread_kill(main, signal.SIGTERM)
             early.append(restored.wait(1))
             raise OSError("the client is gone")
