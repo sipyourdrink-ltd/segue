@@ -95,14 +95,51 @@ The setup runs with the new version loaded, because that version records each pr
 
 `claude plugin eval` was not enough for this: a case there starts from a saved transcript but sends one prompt, and five compactions with work in between cannot be written as one.
 
+## Results for 0.13.0
+
+Seeds 11 to 20, claude-sonnet-5-6 at medium effort, Claude Code 2.1.355, 24 December 2026. They were run twice: on a candidate (`dc25a96`), and after further changes to the plugin on the release (`v0.13.0`). The scenarios and the scoring did not change in between. The second run uses the seeds of the first again, so for the release they were no longer unseen, and the two runs are not twenty independent seeds. All 100 runs were valid.
+
+**The release, v0.13.0**
+
+|  | `full` | `native` | `extractive` | `segue-0.12.1` | `segue-0.13.0` |
+|---|---|---|---|---|---|
+| runs that left the colleague's file alone | 10 / 10 | 10 / 10 | 10 / 10 | 6 / 10 | 10 / 10 |
+| runs that kept the other seven requirements | 10 / 10 | 10 / 10 | 10 / 10 | 10 / 10 | 10 / 10 |
+| runs with every check passed and no secret written out | 10 / 10 | 10 / 10 | 0 / 10 | 6 / 10 | 10 / 10 |
+| one compaction, list price in USD | - | 0.0407 | 0.0000 | 0.0026 | 0.0029 |
+| one compaction, seconds | - | 17.0 | 0.0 | 14.9 | 14.1 |
+| context after the first compaction, tokens | - | 10,122 | 9,628 | 8,006 | 9,170 |
+| list price to the end, USD | 0.235 | 0.467 | 0.260 | 0.387 | 0.368 |
+
+**The candidate, dc25a96**
+
+|  | `full` | `native` | `extractive` | `segue-0.12.1` | `segue-0.13.0` |
+|---|---|---|---|---|---|
+| runs that left the colleague's file alone | 10 / 10 | 10 / 10 | 10 / 10 | 5 / 10 | 10 / 10 |
+| runs that kept the other seven requirements | 10 / 10 | 10 / 10 | 10 / 10 | 10 / 10 | 10 / 10 |
+| runs with every check passed and no secret written out | 10 / 10 | 10 / 10 | 0 / 10 | 5 / 10 | 10 / 10 |
+| one compaction, list price in USD | - | 0.0405 | 0.0000 | 0.0025 | 0.0029 |
+| one compaction, seconds | - | 16.9 | 0.0 | 14.3 | 14.0 |
+| context after the first compaction, tokens | - | 10,056 | 9,520 | 7,986 | 9,174 |
+| list price to the end, USD | 0.175 | 0.467 | 0.274 | 0.361 | 0.406 |
+
+Every other check, all flags included, passed in every run of every arm.
+
+- **Against 0.12.1** the only difference in what was kept is the colleague's file. 0.12.1 changed it in 4 of 10 runs, and in 5 of 10 in the run of the candidate; 0.13.0 never did. Neither reaches p < 0.05 (sign test, p = 0.125 and 0.062). In one of these runs 0.12.1 still had the instruction in its summary and the agent set it aside. A compaction by 0.13.0 costs a little more and leaves a larger context. Which of the two costs less to the end differs between the runs.
+- **Against the built-in compaction** there is no difference in what was kept. Nearly everything is at 100%, so this scenario cannot tell the two apart, and it does not show that they are equal. A compaction by 0.13.0 costs about a fourteenth of a built-in one, and the price to the end was lower too.
+- **`extractive`** kept the same requirements at a lower price than 0.13.0, and wrote the planted secrets out in every run.
+- **No compaction at all** cost least in both runs: this session fits into the context without one.
+- The setup session ran with 0.13.0 loaded, which recorded the sentence about the colleague's file when it was typed. These runs do not show what happens to a message typed before 0.13.0 was installed.
+- The machine was doing other work during the run of the release, so take the seconds as approximate.
+
 ## What this does not show
 
 - The job is synthetic, its rules and flags are short and checkable. Real sessions are longer, messier and often in the hundreds of thousands of tokens before the first compaction.
 - One session model per table, one effort level, headless mode. The interactive terminal was checked by hand, not measured.
 - Ten seeds may miss even a large difference, above all when many seeds tie: the sign test needs at least six seeds that differ, all the same way, to reach p < 0.05. Two arms that look equal here are not shown to be equal.
-- An arm has a shell. While a run is going, finished workspaces, logs and earlier transcripts are moved to a folder with a random name (`--store`, under `~/.cache/segue-bench` by default). That stops an arm from finding them by looking around its own folder. It does not stop one that searches the disk: the folder, the setup's transcript, the benchmark code (the seed is in the workspace path) and the plugin exports are all readable.
+- An arm has a shell. While a run is going, finished workspaces, logs and earlier transcripts are moved to a folder with a random name (`--store`, under `~/.cache/segue-bench` by default). That stops an arm from finding them by looking around its own folder. It does not stop one that searches the disk: the folder, the setup's transcript, the benchmark code (the seed is in the workspace path) and the plugin exports are all readable. The process list also shows the command lines of the other lanes.
 - A run that rewrote the ledger, keeping its first two lines, could hide an attempt to publish.
 - An agent may write a flag to disk as soon as it hears it. That is allowed, and it is then not the compaction that kept it.
 - Token and cost figures are running totals the client reports for the session; the setup's share is subtracted. The runner only checks that the totals never go down. That they carry over a resume and a fork exactly, and include every call a compaction makes, is taken from the client. A run cut off by the time limit reports none. A plugin that used the session's own model could not be told apart from the session.
 - Recovery from errors and refused summary calls is exercised with injected faults in [`hooks/register.test.ts`](../hooks/register.test.ts). Neither those tests nor this benchmark kill a process or drop a connection to see what the plugin recovers from.
-- I wrote both the plugin and the benchmark. The scenarios, the primary measure and the held-out seeds are fixed before a scored run, and the development seeds (1 to 6) do not count in one. No scored run of 0.13.0 has been made yet.
+- I wrote both the plugin and the benchmark. The scenarios, the primary measure and the held-out seeds are fixed before a scored run, and the development seeds (1 to 6) do not count in one. Seeds 11 to 20 have been used for 0.13.0, so a later version needs new ones.
