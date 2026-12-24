@@ -21,7 +21,7 @@ Versions before 0.13.0 are described on the [releases page](https://github.com/s
 
 ### Changed
 
-- Each compaction makes a second, short call to the small model, which checks the reply. Measured with Haiku, it costs about a tenth of a cent at most and takes one to two seconds.
+- A compaction can make a second, short call to the small model, which checks the reply. Measured with Haiku, it costs about a tenth of a cent at most and takes one to two seconds.
 - After a manual `/compact` the agent is told that your next message comes first. After an automatic one it is told to carry on.
 - A compaction no longer waits for running subagents, in Claude Code or in Codex. Claude Code keeps them and Workflow runs going through a compaction, and they report back; the card lists those that have not ended.
 - A speculative compaction is no longer summarised: its card could be out of date by the time the real one ran.
@@ -45,4 +45,4 @@ Versions before 0.13.0 are described on the [releases page](https://github.com/s
 ### Removed
 
 - The options `holdForAgentsMinutes` and `agentGuardPercent`, and for Codex `SEGUE_HOLD_MINUTES` and `SEGUE_GUARD_PERCENT`, and with them the refusal of a new subagent when the context is nearly full. A value left in your settings is ignored.
-- The project files `.claude/handoff-current.md` and `handoff-<session>.md`, the `.summary.md` copy beside a card, the index `cards.jsonl` and the PreCompact shell hook: where the module does not load, nothing is added to the compaction any more. Such files from earlier versions are neither read nor deleted, and you can delete them. In Claude Code, cards of earlier versions are read as before.
+- The project files `.claude/handoff-current.md` and `handoff-<session>.md`, the `.summary.md` copy beside a card, the index `cards.jsonl` and the PreCompact shell hook: where the module does not load, nothing is added to the compaction any more. The list of Workflow runs is still printed after a compaction or a resume. Such files from earlier versions are neither read nor deleted, and you can delete them. In Claude Code, cards of earlier versions are read as before.

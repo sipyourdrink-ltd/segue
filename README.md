@@ -29,7 +29,7 @@ After a compaction the agent keeps a summary and loses the thread: which step it
 
 - **Your words are not left to a summary.** Each prompt is recorded when you send it, also one typed while the agent is working, and so is each answer you give in a question dialog. They come back verbatim after every compaction, up to 16,000 characters in all. Beyond that the longest messages are cut in the middle, and the text says where a cut one stands whole: on which lines of this card, in an earlier card, or in none. What another session, a scheduled prompt or a skill says is not counted as yours. A command is recorded when it has arguments, `/compact` never.
 - **A card on disk, not only a summary in context.** It outlives a crash and can be handed to another session. The next compaction gives its sections to the small model again, so the plan is carried on instead of being rebuilt from the last summary.
-- **Two calls to a small model:** one writes the summary and the card, a short one checks them. [What it costs](#what-it-costs).
+- **Up to two calls to a small model:** one writes the summary and the card, a short one checks them. [What it costs](#what-it-costs).
 - **Fails open.** An API error, a reply without a summary or a card, or one that the check turns down: the built-in summary runs, your messages still follow it, and so does the card if it was written. How often the check errs is said [below](#how-it-works). If the hook itself throws, you get the built-in summary and your messages.
 - **Running work is left alone.** Subagents and Workflow runs go on through a compaction. The card lists those that have not ended, subagents with their ids and prompts, Workflow runs with how to resume them, and tells the agent not to start them again.
 - **No packages.** Two source files and a short shell script for Claude Code, one Node script for Codex: [`hooks/`](hooks/), [`codex/segue.mjs`](codex/segue.mjs). The shell script uses `python3`, where there is one, to read how a Workflow run ended; without it an ended run is reported as not readable yet.
@@ -104,7 +104,7 @@ A shorter card runs under Codex through its command hooks: [`codex/segue.mjs`](c
 | handoff card before compaction | yes | yes, to `~/.codex/handoffs/` |
 | the summary itself | written on Haiku | Codex's own; a hook cannot replace it |
 | your messages, word for word | in the context and in the card | in the card. In the context Codex itself keeps recent ones, within a limit of its own |
-| the instruction to continue from the card | in the summary | as developer context when the session goes on after a compaction. On resume it names the last card and says that it may be older than the conversation. After a compaction that got no card it says so and names an earlier one. Where it cannot tell that the card is the last compaction's, it says that the card may be from an earlier one |
+| the instruction to continue from the card | in the summary | as developer context when the session goes on after a compaction. On resume it names the last card and says that it may be older than the conversation. After a compaction that got no card it says so and names an earlier one; where there is none, nothing is added. Where it cannot tell that the card is the last compaction's, it says that the card may be from an earlier one |
 | the subagents still running | from the engine | recorded by the `SubagentStart` and `SubagentStop` hooks |
 | who writes the card | Haiku, or the model you set | `codex exec --ephemeral` on the model you set (`SEGUE_MODEL`, default: your Codex default) |
 
@@ -130,7 +130,7 @@ Tested with Codex 0.180.0 on macOS: the script on the transcript of a real sessi
 
 ### what it costs
 
-Two calls to a small model for each compaction, on Haiku unless you set another. One writes the summary and the card. The other checks them. It is short: measured with Haiku, it cost about a tenth of a cent at most and took one to two seconds. [`bench/`](bench/) measures what compaction costs over a whole session.
+Up to two calls to a small model for each compaction, on Haiku unless you set another. One writes the summary and the card. The other checks them. A conversation with too little in it gets neither, and a reply that a rule turns down is not checked. Where segue's summary is not used, Claude Code makes its built-in one as well. The check is short: measured with Haiku, it cost about a tenth of a cent at most and took one to two seconds. [`bench/`](bench/) measures what compaction costs over a whole session.
 
 ### what the agent reads afterwards
 
@@ -268,7 +268,7 @@ you send a prompt
    ├─ census            git state, or your censusCommand
    ├─ model call        transcript (tool output clipped) + previous card + census + task list
    │                    →  <summary> + <handoff>
-   ├─ check             a second, short model call: an account of the conversation, or a refusal?
+   ├─ check             a second, short call unless a rule has settled it: an account of the conversation, or a refusal?
    ├─ write the card    <handoffDir>/<date>-<time>-<session>.md, never over an existing file
    ├─ replace history   summary + "continue from <card>" + your messages + the most recent messages
    └─ toast             handoff card: <path>
@@ -282,7 +282,7 @@ you send a prompt
 | you stop a compaction with Esc | the record of your messages is as if it had not been asked for; a card that was written by then stays on disk |
 | the engine does not take or give the record, or does not answer for five seconds | segue goes on with what it holds in memory and what the conversation shows, and writes the record with the next change |
 | Claude Code never comes back from another call of segue's: for a file, a command, the messages, a mask | segue goes on without what it asked for. One such call held up a prompt by about five and a half seconds in the tests, and a compaction by about 30. The next call of the same kind has half a second to answer in, and after two such a moment only, until one of them comes back |
-| Claude Code does not say which session it is: it is late, refuses, or names none | for a compaction it is asked once more. The session that runs by then counts as the one that is compacted only if its conversation has one of the messages, as far as Claude Code names them; else no card is written. Nothing is taken from or kept in memory for another session: the log is made from the engine's record and the conversation. What the engine did not take of a message goes to its session when Claude Code names it. If it never does and the engine has no record, a message sent while a turn ran can be missing; the debug log says so, after ten seconds at the latest |
+| Claude Code does not say which session it is: it is late, refuses, or names none | a message and a compaction belong to the session in which they began. segue has that session's name from a later answer in it, or from its end, which Claude Code announces. What cannot be written because the session has changed waits in memory until that session runs again. A compaction waits up to 15 seconds for the name. Without it, a message that the engine had not recorded comes back only with the next compaction, or not at all if Claude Code ends before that. A session that is never named gets no card; if the engine keeps no record there either, a message sent while a turn ran can be missing, and the debug log says so after ten seconds |
 | the output limit cuts the card off | the card is written as far as it got, if that is at least the goal and one more section; if not, the built-in summary runs |
 | the reply goes on to the card without closing `</summary>` | the card's first heading ends the summary; of a card written twice, the fuller one counts |
 | the card cannot be written | the summary and your messages stand without the pointer. A card that was written before the engine gave its record, and could not be written again, is still named, and the pointer says what it can lack |
@@ -313,8 +313,10 @@ CI installs the latest Claude Code on every run, so a red badge can also mean th
 
 - **The interface is experimental.** A Claude Code update can change it. The failure mode is the built-in compaction, and the toast or the debug log says so.
 - **The card and the summary are written by a small model.** It is told to cite an artefact for every "done" and to mark the rest unconfirmed, and the agent is told to check the card against the repository. It is still a hypothesis. Your messages are the part that does not depend on it.
+- **The check of a reply does not see whether a summary is of this conversation.** It asks whether the reply is an account of a conversation at all, and for two paths, ids, numbers or longer words that this one has as well. An account of other work can have those by chance: of 1,722 summaries written by hand and set beside another conversation in the same language, 488 did. We have not seen a model write such a reply.
 - **Your messages are carried, not enforced.** Whether the agent follows a rule is still up to the model.
 - **Before Claude Code 2.1.333 a message typed while the agent is working can be missing after a resume.** Those versions do not keep the record with the conversation, and the transcript given to the hook leaves such messages out. For the same reason a message that you took back with a rewind past a compaction can stay in the log there.
+- **A message can come back twice.** We have seen it only in simulated sessions, where Claude Code was slow to say which session a call is of, or did not say it, while sessions were being resumed or restarted. Nothing is lost by it: the same message stands in the log a second time.
 - **The time limits above run on Claude Code's own timer.** Where that timer fails or never comes back and another call does not come back either, segue waits for that call.
 - **The record has room for about 60,000 characters** of what the conversation itself does not show. What you type into a running turn beyond that goes into a file beside the cards, `<date>-<time>-<session>-messages.jsonl`, with secrets masked, and the next compaction puts it into its card. When that file cannot be written, or is gone, edited or outside `handoffDir` by then, a new process has only what the record kept: long messages cut in the middle, the oldest possibly gone. The log says which messages no card has whole.
 - **Very long transcripts are trimmed for the model call,** to 420,000 characters. Your messages go in first; of the rest, about the first 40,000 characters and the most recent ones. When your messages alone are longer than that, the model gets their beginning and their end.
