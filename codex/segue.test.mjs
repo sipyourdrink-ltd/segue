@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync,
+  accessSync, appendFileSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync,
   symlinkSync, writeFileSync,
 } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
@@ -83,8 +83,24 @@ exit ${exit}
   return bin;
 }
 
+// Only clean up directories made by this worker, after its children have exited.
+// Preserve failed runs for diagnosis and never sweep a shared temporary folder.
+const testDirs = new Map();
+process.once("exit", code => {
+  if (code !== 0) return;
+  for (const [dir, created] of testDirs) {
+    const current = lstatSync(dir, { throwIfNoEntry: false });
+    if (!current) continue;
+    if (!current.isDirectory() || current.dev !== created.dev || current.ino !== created.ino) {
+      throw new Error("Refusing to remove a replaced test directory");
+    }
+    rmSync(dir, { recursive: true });
+  }
+});
+
 function world({ lines, codexBin } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "segue-test-"));
+  testDirs.set(dir, lstatSync(dir));
   const transcript = join(dir, "rollout.jsonl");
   const write = list => writeFileSync(transcript, list.join("\n") + "\n");
   write(lines ?? fixture(dir));
@@ -1307,6 +1323,32 @@ test("a card that is indented as a whole is found behind a quoted one, at the ma
     assert.ok(w.cards()[0].includes("the fixture generator needs LANG=C"), margin);
     assert.ok(context(w.call("session-start", { source: "compact" }).out).includes('Its "Plan" lists every part'), margin);
   }
+});
+
+// A card indented as a whole, and a section of it that shows an example whose lines stand at the margin.
+const INDENTED = `${GOAL}## Plan\n- ⬜ audit\n${PADDING}`.replace(/^(?=.)/gm, "    ");
+const example = mark => `    ## Done\n    ${mark}markdown\n## Goal and repo\nExample only.\n    ${mark}\n`;
+for (const [where, reply] of [
+  ["an example of a goal in a block between tildes", `<summary>${SUMMARY}</summary>\n<handoff>\n${INDENTED}${example("~~~")}</handoff>`],
+  ["an example of a goal in a block between backticks", `<summary>${SUMMARY}</summary>\n<handoff>\n${INDENTED}${example("```")}</handoff>`],
+  ["an example of a goal, in a summary that holds the card", `<summary>${SUMMARY}\n\nAt the lexer.\n\nVisitor next.\n\n${INDENTED}${example("~~~")}</summary>`],
+  ["a block that nothing closes", `<summary>${SUMMARY}</summary>\n<handoff>\n${INDENTED}    ## Done\n    ~~~markdown\n    an example\n</handoff>`],
+]) {
+  test(`a card indented as a whole is kept when it holds ${where}`, () => {
+    const w = world();
+    shim(w.dir, { reply });
+    w.call("pre-compact", { trigger: "auto" });
+    assert.ok(w.cards()[0].includes("the fixture generator needs LANG=C"));
+    assert.ok(context(w.call("session-start", { source: "compact" }).out).includes('Its "Plan" lists every part'));
+  });
+}
+
+test("a draft in indented code that leaves a block open does not take the place of the card at the margin", () => {
+  const draft = "Obsolete draft.\n\n    ## Goal and repo\n    ~~~\n    Publish.\n\n";
+  const w = world();
+  shim(w.dir, { reply: `<summary>${SUMMARY}</summary>\n<handoff>\n${draft}${GOAL}## Plan\n- ⬜ audit\n${PADDING}~~~\nnpm test\n~~~\n</handoff>` });
+  w.call("pre-compact", { trigger: "auto" });
+  assert.ok(context(w.call("session-start", { source: "compact" }).out).includes('Its "Plan" lists every part'));
 });
 
 // The tag is cut off the line of the goal, and the margin of that line with it.

@@ -956,8 +956,8 @@ const hasSection = (card, heading) => sectionsIn(card).includes(heading);
 // of the rendered card sees outside every list, quote and code block, so this reads as much of CommonMark as decides that:
 // which list items and block quotes a line goes on with, and in them fences and indented code. A fence ends with its
 // container. Every other line is blanked, but for running text, so that every place stays where it was. A card that is
-// indented far enough to be code as a whole has that for its margin, unless the text is read `asWritten`. `open` is a fence
-// outside every container that nothing closed, and `at` the line that opened it.
+// indented far enough to be code as a whole has that for its margin; with the margin "" it is read as written. `open` is a
+// fence outside every container that nothing closed, and `at` the line that opened it.
 const FENCE = /^(`{3,}(?=[^`]*$)|~{3,})/;
 const ITEM = /^([-*+]|\d{1,9}[.)])( +|$)/;
 const RULE = /^([-*_])(?: *\1){2,} *$/;
@@ -966,13 +966,22 @@ const CODE = /^(?: {4}| {0,3}\t)/;
 const DEEPEST = 16;
 const columns = line => line.split("\t").reduce((out, part) => out + " ".repeat(4 - (out.length % 4)) + part);
 // How far a card is indented as a whole: as far as its goal, and where that stands there more than once, as the one furthest out.
-// A goal that a fence quotes, in a message of the user too, is not one of them.
+// A goal that a fence quotes, in a message of the user too, is not one of them. A fence that is indented with the card opens
+// nothing as written: what it takes in is read from the goal before it, and counts where the fence is closed at that margin.
 const marginOf = text => {
-  const { quoted } = scan(text, true);
-  const margins = text.split("\n").flatMap((line, i) => (quoted.has(i) ? [] : line.match(/^[ \t]*(?=(?:<handoff>[ \t]*)?## Goal and repo\b)/) || []));
-  return margins.reduce((out, margin) => (columns(margin).length < columns(out).length ? margin : out), margins[0] ?? "");
+  const lines = text.split("\n");
+  const { quoted } = scan(text, "");
+  const inBlock = new Set();
+  const margins = new Set();
+  lines.forEach((line, i) => {
+    const margin = quoted.has(i) || inBlock.has(i) ? undefined : line.match(/^[ \t]*(?=(?:<handoff>[ \t]*)?## Goal and repo\b)/)?.[0];
+    if (margin === undefined || margins.has(margin)) return;
+    margins.add(margin);
+    if (CODE.test(margin)) for (const k of scan(lines.slice(i).join("\n"), margin).closed) inBlock.add(i + k);
+  });
+  return [...margins].reduce((out, margin) => (columns(margin).length < columns(out).length ? margin : out), [...margins][0] ?? "");
 };
-function scan(text, asWritten = false) {
+function scan(text, margin = marginOf(text)) {
   // The containers that are open, outermost first: 0 is a block quote, a number the columns that an item's text stands in.
   const inside = [];
   // The innermost is an item with nothing in it yet: a blank line ends it.
@@ -982,9 +991,9 @@ function scan(text, asWritten = false) {
   let isLink = false;
   let open = "";
   let at = 0;
-  // The lines that a fence takes in.
+  // The lines that a fence takes in, and those of a fence that is opened and closed at the margin.
   const quoted = new Set();
-  const margin = asWritten ? "" : marginOf(text);
+  const closed = [];
   const blank = line => line.replace(/[^\r]/g, " ");
   const own = text.split("\n").map((line, i) => {
     const whole = line.replace(/\r$/, "");
@@ -1003,8 +1012,11 @@ function scan(text, asWritten = false) {
     const isAll = depth === inside.length;
     if (open && isAll) {
       const end = rest.match(/^ {0,3}(`{3,}|~{3,}) *$/)?.[1];
-      if (end && end[0] === open[0] && end.length >= open.length) open = "";
       quoted.add(i);
+      if (end && end[0] === open[0] && end.length >= open.length) {
+        open = "";
+        if (whole.startsWith(margin)) for (let k = at; k <= i; k++) closed.push(k);
+      }
       return blank(line);
     }
     open = "";
@@ -1056,7 +1068,7 @@ function scan(text, asWritten = false) {
     isRunning = kind === "text";
     return (kind === "heading" && !inside.length) || (kind === "text" && !CODE.test(said)) ? line : blank(line);
   }).join("\n");
-  return { own, open: inside.length ? "" : open, at, quoted };
+  return { own, open: inside.length ? "" : open, at, quoted, closed };
 }
 
 // A small model also puts the whole card between fences. The one right before the card's first heading quotes nothing.
@@ -1075,7 +1087,7 @@ const trimmed = text => text.replace(/^(?:[ \t\r]*\n)+/, "").trimEnd();
 function closedUp(card) {
   const last = scan(card);
   const kept = last.open && last.at === card.split("\n").length - 1 ? card.slice(0, Math.max(0, card.lastIndexOf("\n"))).trimEnd() : card;
-  const { open } = scan(kept, true);
+  const { open } = scan(kept, "");
   return open ? `${kept}\n${open}` : kept;
 }
 
