@@ -1,7 +1,7 @@
 {
   "name": "segue",
-  "version": "0.12.1",
-  "description": "Compaction that continues without a break: writes a handoff card before /compact and auto-compact, summarises on Haiku, and tells the agent to carry on from the card. Falls back to the built-in summary on any failure.",
+  "version": "0.13.0",
+  "description": "Compaction that continues without a break: writes a handoff card before /compact and auto-compact, summarises on Haiku, carries your own messages over word for word up to a size limit, and tells the agent to carry on from the card. Falls back to the built-in summary when that fails.",
   "author": {
     "name": "Alex Chernysh",
     "url": "https://github.com/sipyourdrink-ltd"
@@ -17,11 +17,12 @@
     "context",
     "hooks"
   ],
+  "types": "./types/index.d.ts",
   "userConfig": {
     "model": {
       "type": "string",
       "title": "Summary model",
-      "description": "Model that writes the summary and the handoff card. The session's own model is not changed.",
+      "description": "Model that writes the summary and the handoff card and checks them. The session's own model is not changed.",
       "default": "haiku"
     },
     "effort": {
@@ -42,22 +43,10 @@
       "description": "Shell command whose output is given to the summary model as the machine's state. Empty: the built-in git census (branch, uncommitted files, worktrees, recent commits, stashes).",
       "default": ""
     },
-    "holdForAgentsMinutes": {
-      "type": "number",
-      "title": "Hold automatic compaction for running subagents (minutes)",
-      "description": "While subagents started by the conversation are still running, an automatic compaction is held back for up to this long, so their answers arrive before the summary is written. Held only while the context is under 96%. 0: never hold.",
-      "default": 10
-    },
-    "agentGuardPercent": {
-      "type": "number",
-      "title": "Refuse new subagents from this context fill (%)",
-      "description": "An Agent call from the conversation is refused at or above this percentage of the context, with a reason that says to compact or hand off first. 0: off.",
-      "default": 90
-    },
     "preserveTailMessages": {
       "type": "number",
       "title": "Recent messages kept verbatim after compaction",
-      "description": "Up to this many trailing engine messages (with tool calls/results intact, capped at 40k chars) are kept verbatim by handle after the summary. 0: off.",
+      "description": "About this many of the most recent messages stay in the context as they are, up to 40,000 characters: a few more when a result among them needs its call, fewer in a short conversation. A prompt of yours at the very end stays as well, unless it alone is longer than that. 0: none.",
       "default": 4
     }
   }
