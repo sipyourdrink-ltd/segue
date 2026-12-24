@@ -7,7 +7,7 @@ Versions before 0.13.0 are described on the [releases page](https://github.com/s
 ### What to do when updating from 0.12
 
 - Claude Code: `claude plugin marketplace update sipyourdrink`, then `claude plugin update segue@sipyourdrink`, then start a new session. You need Claude Code 2.1.287 or later (was 2.1.278).
-- Codex: the hooks changed (`SessionStart` replaces `PostCompact`, `PreToolUse` is gone), so trust them again in `/hooks`. Hooks wired by hand have to be replaced in `~/.codex/hooks.json`; the [README](README.md#codex-cli-and-the-chatgpt-desktop-app) says how.
+- Codex: run `git pull` in the clone, then `codex plugin add segue@sipyourdrink` again. The hooks changed (`SessionStart` replaces `PostCompact`, `PreToolUse` is gone), so trust them again in `/hooks`. Hooks wired by hand have to be replaced in `~/.codex/hooks.json`; the [README](README.md#codex-cli-and-the-chatgpt-desktop-app) says how.
 - `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS` is no longer needed.
 
 ### Added
