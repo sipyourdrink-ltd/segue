@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import {
   accessSync, appendFileSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync,
@@ -83,20 +83,24 @@ exit ${exit}
   return bin;
 }
 
-// Only clean up directories made by this worker, after its children have exited.
-// Preserve failed runs for diagnosis and never sweep a shared temporary folder.
+// Each test's folders go when it ends, whether it passed or not; those of an interrupted run at the exit, if there is one.
+// Only folders that this process made are removed. To look at them afterwards, set SEGUE_KEEP_TEST_DIRS=1.
 const testDirs = new Map();
-process.once("exit", code => {
-  if (code !== 0) return;
+function removeTestDirs() {
+  if (process.env.SEGUE_KEEP_TEST_DIRS) return;
   for (const [dir, created] of testDirs) {
+    testDirs.delete(dir);
     const current = lstatSync(dir, { throwIfNoEntry: false });
     if (!current) continue;
     if (!current.isDirectory() || current.dev !== created.dev || current.ino !== created.ino) {
       throw new Error("Refusing to remove a replaced test directory");
     }
-    rmSync(dir, { recursive: true });
+    // A process that the test started can still be writing there.
+    rmSync(dir, { recursive: true, maxRetries: 5, retryDelay: 50 });
   }
-});
+}
+afterEach(removeTestDirs);
+process.once("exit", removeTestDirs);
 
 function world({ lines, codexBin } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "segue-test-"));
