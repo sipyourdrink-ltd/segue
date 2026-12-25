@@ -1,0 +1,34 @@
+name: Bug report
+description: Report an observed problem using a small synthetic example.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for an ordinary public bug. For a sensitive issue, follow SECURITY.md in this repository. Check existing issues before submitting.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Segue version/commit, Claude Code or Codex version, and affected hook
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Small example and steps
+      description: A fictional conversation and disposable handoff example. Do not include real transcripts, private instructions or credentials.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed result and limits
+      description: Say what happened, which checks you ran, and what remains unverified. Include only redacted, relevant output.
+    validations:
+      required: true
