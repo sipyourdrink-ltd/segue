@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Segue — pick up the thread after compaction</title>
+  <meta name="description" content="Experimental handoff cards for Claude Code and Codex. Carry the goal, evidence, open steps and your messages across context compaction. Try an offline synthetic check.">
+  <meta name="theme-color" content="#1b7b5a">
+  <link rel="canonical" href="https://sipyourdrink-ltd.github.io/segue/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Segue — pick up the thread after compaction">
+  <meta property="og:description" content="Handoff cards for Claude Code and Codex. Inspect the synthetic example, choose your client, and understand the limits.">
+  <meta property="og:url" content="https://sipyourdrink-ltd.github.io/segue/">
+  <link rel="stylesheet" href="styles.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "Segue",
+    "description": "Experimental handoff cards for Claude Code and Codex sessions across compaction.",
+    "codeRepository": "https://github.com/sipyourdrink-ltd/segue",
+    "url": "https://sipyourdrink-ltd.github.io/segue/",
+    "programmingLanguage": ["JavaScript", "TypeScript"],
+    "license": "https://github.com/sipyourdrink-ltd/segue/blob/{{SOURCE_SHA}}/LICENSE",
+    "version": "{{VERSION}}",
+    "dateModified": "{{CONTENT_DATE}}"
+  }
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <div class="page">
+    <header class="masthead">
+      <a class="wordmark" href="#main" aria-label="Segue home">segue</a>
+      <nav aria-label="Main navigation">
+        <a href="#workflows">Use cases</a>
+        <a href="#try">Offline check</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/sipyourdrink-ltd/segue">Source</a>
+      </nav>
+    </header>
+    <main id="main" tabindex="-1">
+      <section class="hero" aria-labelledby="title">
+        <div>
+          <p class="eyebrow">CLAUDE CODE + CODEX · EXPERIMENTAL</p>
+          <h1 id="title">Pick up the thread after compaction.</h1>
+          <p class="lead">A handoff card keeps the goal, the evidence and the open steps close to your work.</p>
+          <p>Before a long coding conversation is compacted, Segue writes a card to disk. Afterwards, it points the agent back to that card and asks it to check the repository before carrying on.</p>
+          <div class="actions">
+            <a class="button" href="#try">Run the offline check</a>
+            <a class="text-action" href="#install">Choose your client</a>
+          </div>
+          <p class="release-line">
+            <a href="https://github.com/sipyourdrink-ltd/segue/releases/tag/v{{VERSION}}">v{{VERSION}}</a>
+            <span>Apache 2.0</span>
+            <span>Plain Markdown cards</span>
+          </p>
+        </div>
+        <aside class="proof" aria-labelledby="card-title">
+          <p class="eyebrow">INSPECT THE HANDOFF</p>
+          <h2 id="card-title">A file you can read.</h2>
+          <pre class="card-excerpt" tabindex="0" aria-label="Excerpt from the synthetic test card"><code>## Goal and repo
+segue codex adapter
+
+## Next steps
+1. &#96;node --test codex/&#96;
+
+## User log
+…
+Port segue to Codex</code></pre>
+          <p>An excerpt from the test fixture, with repeated sections omitted. The user message is copied from a synthetic transcript; a local stub supplies the model response.</p>
+          <a class="text-action" href="https://github.com/sipyourdrink-ltd/segue/blob/{{SOURCE_SHA}}/codex/segue.test.mjs">Inspect the fixture and assertions</a>
+        </aside>
+      </section>
+
+      <section class="section" id="workflows" aria-labelledby="workflows-title">
+        <div class="section-heading">
+          <p class="eyebrow">WHEN IT HELPS</p>
+          <h2 id="workflows-title">Keep the work legible across the break.</h2>
+        </div>
+        <div class="use-cases">
+          <article>
+            <p class="index">01 / A LONG CHANGE</p>
+            <h3>Continue a refactor.</h3>
+            <p>Leave the goal, changed paths, checks already run and remaining steps together. The next turn can compare the card with the actual branch.</p>
+            <a href="https://github.com/sipyourdrink-ltd/segue/blob/{{SOURCE_SHA}}/README.md#what-the-agent-reads-afterwards">See the handoff structure</a>
+          </article>
+          <article>
+            <p class="index">02 / A PRECISE REQUEST</p>
+            <h3>Carry your words forward.</h3>
+            <p>Keep the original user messages alongside the model's account. Claude Code also carries them into context, up to a 16,000-character limit; Codex keeps them in the card.</p>
+            <a href="https://github.com/sipyourdrink-ltd/segue/blob/{{SOURCE_SHA}}/README.md#limits">Read the size limits</a>
+          </article>
+          <article>
+            <p class="index">03 / WORK IN FLIGHT</p>
+            <h3>Check before restarting.</h3>
+            <p>A Claude Code card lists unfinished subagents and background work. Codex records subagents through its hooks. The card helps the agent check what is still running.</p>
+            <a href="https://github.com/sipyourdrink-ltd/segue/blob/{{SOURCE_SHA}}/README.md#codex-cli-and-the-chatgpt-desktop-app">Compare the two clients</a>
+          </article>
+        </div>
+      </section>
+
+      <section class="section try" id="try" aria-labelledby="try-title">
+        <div>
+          <p class="eyebrow">TRY THE MECHANISM</p>
+          <h2 id="try-title">Two checks. No model calls.</h2>
+          <p>The repository includes a made-up Codex transcript and a local executable that returns a fixed response. These checks write a handoff card, preserve its user message and verify that the next session is pointed to it.</p>
+          <p>Use Git, a POSIX shell and Node 22.15 or later. The clone needs a network connection; the two checks run locally without a model account or API key.</p>
+          <pre class="demo-command" tabindex="0" aria-label="Commands for the offline synthetic check"><code>git clone https://github.com/sipyourdrink-ltd/segue segue-demo
+cd segue-demo
+git checkout --detach {{SOURCE_SHA}}
+node --test \
+  --test-name-pattern='^(pre-compact writes the card and names it|session start after a compaction points at the card)$' \
+  codex/segue.test.mjs</code></pre>
+          <p class="synthetic-result"><strong>Expected: 2 tests pass, 0 fail.</strong><br>Checked on Node 26.15.1. Temporary fixture files are removed when each test finishes.</p>
+        </div>
+        <aside class="next-steps" aria-labelledby="check-scope">
+          <h3 id="check-scope">What this demonstrates</h3>
+          <ol>
+            <li>A synthetic transcript becomes a readable card.</li>
+            <li>The exact user message appears in its user log.</li>
+            <li>The post-compaction hook returns a pointer to the card.</li>
+          </ol>
+          <p>This verifies the adapter with a stubbed response. It does not test model quality, billing or installation in a running Claude Code or Codex client.</p>
+          <a href="https://github.com/sipyourdrink-ltd/segue/actions/workflows/test.yml">See the repository test runs</a>
+        </aside>
+      </section>
+
+      <section class="section" id="install" aria-labelledby="install-title">
+        <div class="section-heading">
+          <p class="eyebrow">INSTALL IN YOUR CLIENT</p>
+          <h2 id="install-title">One card, two integrations.</h2>
+        </div>
+        <div class="install-grid">
+          <article aria-labelledby="claude-title">
+            <h3 id="claude-title">Claude Code</h3>
+            <p>Requires Claude Code 2.1.287 or later. This experimental integration uses function hooks, an interface that can change.</p>
+            <pre tabindex="0" aria-label="Claude Code installation commands"><code>claude plugin marketplace add sipyourdrink-ltd/segue
+claude plugin install segue@sipyourdrink</code></pre>
+            <p>Start a new session. After the next compaction, look for the handoff-card toast and the file in <code>~/.claude/handoffs/</code>.</p>
+            <p>The summary and card use Haiku by default. Your session's model stays the same. Your messages are carried into context as well as the card, within documented limits.</p>
+            <a class="text-action" href="https://github.com/sipyourdrink-ltd/segue/blob/{{SOURCE_SHA}}/README.md#install">Claude Code setup and options</a>
+          </article>
+          <article aria-labelledby="codex-title">
+            <h3 id="codex-title">Codex</h3>
+            <p>Uses command hooks and a Node script. Node 22.15 or later is needed for compressed session files.</p>
+            <pre tabindex="0" aria-label="Codex installation commands"><code>git clone https://github.com/sipyourdrink-ltd/segue \
+  ~/.codex/segue-plugin
+codex plugin marketplace add ~/.codex/segue-plugin
+codex plugin add segue@sipyourdrink</code></pre>
+            <p>Open a new session and review the four hooks in <code>/hooks</code>. They run after you trust them; review again after an update changes them.</p>
+            <p>Codex keeps its own summary. Segue adds a shorter card, written through <code>codex exec --ephemeral</code> using your Codex default model unless you set <code>SEGUE_MODEL</code>.</p>
+            <a class="text-action" href="https://github.com/sipyourdrink-ltd/segue/blob/{{SOURCE_SHA}}/README.md#codex-cli-and-the-chatgpt-desktop-app">Codex setup and limitations</a>
+          </article>
+        </div>
+        <p class="muted install-note">Validation scope: the repository documents real Claude Code compactions. For Codex, the script and hook-response schemas have been checked; native invocation of this version's hooks remains unobserved. This page's offline check adds no fresh native-client installation claim.</p>
+      </section>
+
+      <section class="section limits" id="limits" aria-labelledby="limits-title">
+        <div>
+          <p class="eyebrow">BEFORE YOU RELY ON IT</p>
+          <h2 id="limits-title">Treat the card as a hypothesis.</h2>
+          <p>Check the working tree, files and running processes before continuing. A model-written handoff can be incomplete or wrong.</p>
+          <a class="text-action" href="https://github.com/sipyourdrink-ltd/segue/blob/{{SOURCE_SHA}}/README.md#limits">Read all limits</a>
+        </div>
+        <div class="limit-copy">
+          <h3>Model calls have a cost.</h3>
+          <p>Claude Code can make up to two small-model calls per compaction: one writes the summary and card, one checks them. Built-in summarization can also run on fallback. Codex's card call uses your configured model. Usage and cost depend on your model, account and transcript.</p>
+          <h3>Fallback can lose the additions.</h3>
+          <p>If the Claude Code hook fails or yields unusable output, built-in compaction continues. The card or other additions may be missing. Codex's built-in summary is always separate.</p>
+          <h3>Cards can contain private material.</h3>
+          <p>Pattern masking is incomplete. Keep transcripts and handoff cards private, and review a card before sharing it. Removing the plugin leaves existing cards on disk.</p>
+          <div class="resource-links">
+            <a href="https://github.com/sipyourdrink-ltd/segue/blob/{{SOURCE_SHA}}/README.md#what-it-costs">Cost details</a>
+            <a href="https://github.com/sipyourdrink-ltd/segue/blob/{{SOURCE_SHA}}/README.md#update-roll-back-remove">Update, roll back or remove</a>
+          </div>
+        </div>
+      </section>
+    </main>
+    <footer>
+      <div class="footer-top">
+        <div>
+          <a class="wordmark" href="https://sipyourdrink.ltd/">sip your drink</a>
+          <p>Small tools for work that continues.</p>
+        </div>
+        <nav aria-label="Footer navigation">
+          <a href="https://github.com/sipyourdrink-ltd/segue">Source</a>
+          <a href="https://github.com/sipyourdrink-ltd/segue/blob/{{SOURCE_SHA}}/CHANGELOG.md">Changelog</a>
+          <a href="https://github.com/sipyourdrink-ltd/segue/issues">Report an issue</a>
+          <a href="https://github.com/sipyourdrink-ltd/segue/blob/{{SOURCE_SHA}}/LICENSE">Apache 2.0</a>
+        </nav>
+      </div>
+      <p class="muted source-version">Content checked <time datetime="{{CONTENT_DATE}}">{{DISPLAY_DATE}}</time> · v{{VERSION}} · <a href="https://github.com/sipyourdrink-ltd/segue/commit/{{SOURCE_SHA}}">source {{SOURCE_SHORT}}</a>. No analytics or application scripts on this page. Hosting follows the <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub privacy statement</a>.</p>
+    </footer>
+  </div>
+</body>
+</html>
